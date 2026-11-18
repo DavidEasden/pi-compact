@@ -15,10 +15,21 @@ import type { SessionSummaryEvent } from "./core/summary.ts";
 import type { MemoryRecord, SessionEntryLike } from "./types.ts";
 
 // SDK 根入口会静态加载 CLI、UI 和模型模块；优先只加载宿主本身使用的 session-manager 实现。
-const sdkEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
-const projectionModuleUrl = new URL("./core/session-manager.js", sdkEntry).href;
-const projectionModule = await import(projectionModuleUrl).catch(() => import("@earendil-works/pi-coding-agent"));
-const { buildSessionProjection } = projectionModule as typeof import("@earendil-works/pi-coding-agent");
+// 虚拟模块/编译版运行时不支持 import.meta.resolve，且 npm 安装的扩展未必带 peer 依赖；
+// 因此解析失败时回退到宿主注入的 SDK 入口，仍失败则退化为不可用的投影，避免阻止 Pi 启动。
+type ProjectionModule = typeof import("@earendil-works/pi-coding-agent");
+const loadProjectionModule = async (): Promise<ProjectionModule> => {
+  try {
+    const sdkEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
+    return await import(new URL("./core/session-manager.js", sdkEntry).href);
+  } catch {
+    return await import("@earendil-works/pi-coding-agent");
+  }
+};
+const projectionModule = await loadProjectionModule().catch(() => undefined);
+const buildSessionProjection: ProjectionModule["buildSessionProjection"] = projectionModule?.buildSessionProjection ?? (() => {
+  throw new Error("pi-compact: 无法加载宿主 session projection 模块");
+});
 
 const CUT_POINT_ROLES = new Set(["user", "assistant", "bashExecution", "custom", "branchSummary", "compactionSummary"]);
 const TERMINAL_ASSISTANT_REASONS = new Set(["error", "aborted"]);
