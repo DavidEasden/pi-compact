@@ -112,7 +112,7 @@ pi install /absolute/path/to/pi-compact
 pi install -l /absolute/path/to/pi-compact
 ```
 
-当前项目使用 Pi 的 `@earendil-works/pi-coding-agent` API，并按 Pi `1.4.0` 验证 `context_edit`、压缩后的消息投影和当前扩展生命周期。Pi 和 `typebox` 是 peer dependencies，由 Pi 环境提供；开发依赖固定 Pi `1.4.0`，用于可重复的宿主集成测试。
+当前项目使用 Pi 的 `@earendil-works/pi-coding-agent` API，并按 Pi `1.6.0` 验证 `context_edit`、压缩后的消息投影和当前扩展生命周期。Pi 和 `typebox` 是 peer dependencies，由 Pi 环境提供；开发依赖固定 Pi `1.6.0`，用于可重复的宿主集成测试。
 
 ## 配置
 
@@ -341,7 +341,7 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 2. 使用 Pi 提交前的 context projection，将边界之前的可见消息转换成带 ID 的审计记录。`context_edit` 的省略会影响 checkpoint 的计数和哈希，替换会影响派生记忆使用的投影记录内容；原始 entry 仍可通过显式召回回放。
 3. 生成包含 `compactor`、`sourceCount`、`sourceHash`、`keptEntryId` 的 checkpoint。当 `sessionSummary.enabled` 和 `sessionSummary.inject` 开启且可识别 session 时，在 `handoff.items` 中优先交接初始要求、范围更正、用户决定和最近验证。每项带来源 `entryId`，配对的工具结果还可用 `callEntryId` 核对调用参数。长日志优先摘取诊断行和末尾统计。带交接包的完整 JSON 上限为 `min(3000, summaryMaxChars, sessionSummary.maxChars)` 个字符，含转义。预算紧张时先缩短摘录，再减少条目，最后退回指针。
 4. 保存 `sourceEntryIds`、`sourceHash`、`sourceRecordCount`、`keptEntryId`、`omittedRecordCount`、`checkpointChars`、`summaryMaxChars`、`isSplitTurn`、`estimatedTokensAfter`（字符数 / 4 向上取整，不是 provider usage）。扩展不会伪造计费 `usage`；Pi 会自行计算包含完整上下文的压缩后估算值。
-5. 使用 Pi 1.4.0 的 `buildSessionProjection()` 预演候选 compaction，检查应用 `context_edit` 省略与替换后的保留尾部。结果必须跟在对应调用之后，普通调用必须有结果；已被 checkpoint 替换的前缀不阻塞压缩。边界不安全时在当前 compaction window 内逐个预演更早边界；没有安全边界、无法构造投影或请求中止时取消，不落回 LLM 摘要。Pi 的 `error`、`aborted` assistant 终态允许无结果调用。安全校验通过后，checkpoint 生成出错会降级为指针型 JSON；回退后重新计算 `isSplitTurn`。
+5. 使用 Pi 1.6.0 的 `buildSessionProjection()` 预演候选 compaction，检查应用 `context_edit` 省略与替换后的保留尾部。结果必须跟在对应调用之后，普通调用必须有结果；已被 checkpoint 替换的前缀不阻塞压缩。边界不安全时在当前 compaction window 内逐个预演更早边界；没有安全边界、无法构造投影或请求中止时取消，不落回 LLM 摘要。Pi 的 `error`、`aborted` assistant 终态允许无结果调用。安全校验通过后，checkpoint 生成出错会降级为指针型 JSON；回退后重新计算 `isSplitTurn`。
 6. Pi 提交 compaction 并发出成功事件后，才在同一文件锁中生成窗口清单并写入 `.pi/pi-compact/windows.jsonl`；窗口 ID 绑定 sessionId 与实际 compaction entry，重复事件不会重复写入。规则派生记忆也在成功后写入。失败或取消不会留下窗口及派生记录。旧 checkpoint 中的 `details.window` 仍可读取，新清单以窗口日志为准。
 
 原始 session entries 是历史事实来源；结构化会话摘要是从 primary 记录生成的确定性摘录索引，带来源 entry IDs 和源哈希，不做语义推断，也不验证原文陈述。用户写入的 memory log 才是长期权威记忆事实来源。交接包随 Pi 的 compaction entry 保存。v3 会话摘要日志同时记录已提交的交接包和证据增量，兼容读取 v1 快照和 v2 增量。图片等非文本内容在文本提取中仅显示占位信息。
@@ -430,7 +430,7 @@ tests/                   单元测试
 - 日志锁在 token/metadata 不匹配时不删除，活锁不按年龄回收；无效 metadata 在宽限期后可回收。跨平台启动时间身份（Linux `/proc`、Unix `ps`、Windows `Get-Process`）与无法验证时的保守等待均有不依赖切换 `process.platform` 或真实 PID 复用的单测。
 - 干净依赖安装、TypeScript 类型检查和真实 Pi CLI 扩展加载。
 
-- Pi 1.4.0 真实 SDK 的元数据切点、完整 overflow retry、`context_edit` 省略/替换与切点预演、孤立工具结果取消、并行及顺序工具换窗后续跑、用户中止、取消后的无副作用、成功事件去重和会话保存恢复。
+- Pi 1.6.0 真实 SDK 的元数据切点、完整 overflow retry、`context_edit` 省略/替换与切点预演、孤立工具结果取消、并行及顺序工具换窗后续跑、用户中止、取消后的无副作用、成功事件去重和会话保存恢复。
 - 记忆工具禁用、session 范围隔离、显式历史状态查询、长正文与 JSON 元数据预算、搜索和读取分页。
 
 尚未覆盖线上模型 API 的真实网络响应和计费，以及交互 TUI 的人工操作与长时间运行。
