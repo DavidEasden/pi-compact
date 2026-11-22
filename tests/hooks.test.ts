@@ -182,6 +182,32 @@ test("checkpoint 记录遵循 context projection，不重新读取被隐藏的 r
 });
 
 
+test("交接开关、投影替换和提交时机在正常 hook 路径生效", async () => {
+  const harness = createHarness();
+  try {
+    registerHooks(harness.pi as any);
+    const session = SessionManager.inMemory(harness.cwd);
+    const goal = session.appendMessage({ role: "user", content: "已被替换的要求", timestamp: Date.now() });
+    session.appendContextEdit(goal, { content: "保留可见的新要求" });
+    const kept = session.appendMessage({ role: "user", content: "继续", timestamp: Date.now() });
+    const prepare = harness.handlers.get("session_before_compact")![0];
+    const event = { reason: "manual", branchEntries: session.getBranch(), preparation: { firstKeptEntryId: kept, tokensBefore: 120 } };
+    const ctx = { cwd: harness.cwd, sessionManager: session, ui: { notify() {} } };
+    const enabled = await prepare(event, ctx);
+    assert.match(enabled.compaction.summary, /保留可见的新要求/);
+    assert.doesNotMatch(enabled.compaction.summary, /已被替换的要求/);
+    for (const sessionSummary of [{ enabled: false }, { inject: false }, { maxChars: 2 }]) {
+      writeFileSync(join(harness.cwd, ".pi", "pi-compact.json"), JSON.stringify({ sessionSummary }));
+      const result = await prepare(event, ctx);
+      assert.equal(JSON.parse(result.compaction.summary).handoff, undefined);
+      assert.equal(JSON.parse(result.compaction.summary).sourceHash, enabled.compaction.details.sourceHash);
+    }
+    assert.deepEqual(readSessionSummaryEvents(harness.cwd, session.getSessionId()), []);
+  } finally {
+    rmSync(harness.cwd, { recursive: true, force: true });
+  }
+});
+
 test("session_before_compact 在边界可能破坏工具链时取消压缩", async () => {
   const harness = createHarness();
   try {

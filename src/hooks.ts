@@ -3,7 +3,8 @@ import type { ExtensionAPI, ProjectedSessionEntry, SessionEntry } from "@earendi
 import { loadConfig } from "./config.ts";
 import { estimateTokensFromChars, estimateTokensFromText, toolCallIds } from "./core/content.ts";
 import { deriveFacts, derivedFactKey } from "./core/derive.ts";
-import { buildDetails, renderLedger } from "./core/ledger.ts";
+import { buildHandoff } from "./core/handoff.ts";
+import { buildDetails, checkpointHandoff, renderLedger } from "./core/ledger.ts";
 import { hashRecords, recordsFromProjectedEntries } from "./core/session.ts";
 import { runtimeStats } from "./core/runtime-stats.ts";
 import { appendMemoryEvents, contentHash, loadMemories, memoryLogPath, readWindowEvents, withMemoryLogLock, withWindowLogLock } from "./core/store.ts";
@@ -142,6 +143,11 @@ const recordsBeforeCut = (branch: SessionEntryLike[], keptEntryId: string, exclu
   if (cut < 0) throw new Error(`kept entry ${keptEntryId} is absent from the active projection`);
   return recordsFromProjectedEntries(projection.slice(0, cut));
 };
+
+const compactionIdsOf = (branch: SessionEntryLike[]): string[] => branch
+  .filter((entry) => entry.type === "compaction" && (entry.details as any)?.compactor === "pi-compact")
+  .map((entry) => entry.id)
+  .filter((id): id is string => typeof id === "string");
 
 const sessionIdOf = (ctx: any): string | undefined => {
   try {
@@ -371,10 +377,13 @@ export const registerHooks = (pi: ExtensionAPI): void => {
     const branch: SessionEntryLike[] = (() => {
       try { return ctx.sessionManager?.getBranch?.() ?? []; } catch { return []; }
     })();
+    let lastCompaction: SessionEntryLike | undefined;
     let lastPiCompactEntry: SessionEntryLike | undefined;
     const compactionIds: string[] = [];
     for (const entry of branch) {
-      if (entry.type === "compaction" && (entry as any).details?.compactor === "pi-compact") {
+      if (entry.type !== "compaction") continue;
+      lastCompaction = entry;
+      if ((entry as any).details?.compactor === "pi-compact") {
         lastPiCompactEntry = entry;
         if (typeof entry.id === "string") compactionIds.push(entry.id);
       }
@@ -411,6 +420,7 @@ export const registerHooks = (pi: ExtensionAPI): void => {
     const compactionEntryId = typeof lastPiCompactEntry?.id === "string" ? lastPiCompactEntry.id : "";
     const compactionDetails = (lastPiCompactEntry as any)?.details ?? {};
     const pointerFp = contentHash(JSON.stringify({
+      activeCheckpoint: lastCompaction?.id ?? "",
       windowId: compactionDetails.windowId ?? "",
       sourceCount: compactionDetails.sourceCount ?? compactionDetails.sourceRecordCount ?? "?",
       sourceHash: String(compactionDetails.sourceHash ?? "").slice(0, 16),
@@ -437,7 +447,15 @@ export const registerHooks = (pi: ExtensionAPI): void => {
 
     runtimeStats.injection.misses += 1;
     // 步骤 3：cache miss，重新渲染。摘要只在 miss 时渲染，命中时直接复用整段输出。
-    const summaryText = summary ? renderSessionSummary(summary, config.sessionSummary.maxChars) : "";
+    let summaryText = "";
+    if (summary) {
+      // 宿主只投影最新 checkpoint。已在其中交接的来源不再进入系统提示。
+      const embedded = lastCompaction === lastPiCompactEntry ? checkpointHandoff(lastCompaction?.summary) : undefined;
+      const shown = new Set(embedded?.items.map((item) => item.entryId));
+      const evidence = summary.evidence.filter((item) => !shown.has(item.entryId));
+      const remaining = config.sessionSummary.maxChars - (embedded ? String(lastCompaction?.summary).length : 0);
+      if (evidence.length && remaining > 2) summaryText = renderSessionSummary({ ...summary, evidence }, remaining);
+    }
     let compactionPointer = "";
     if (lastPiCompactEntry) {
       const d = (lastPiCompactEntry as any).details ?? {};
@@ -455,7 +473,7 @@ export const registerHooks = (pi: ExtensionAPI): void => {
         "  - 若缺少关键信息（之前的代码、命令输出、讨论细节、具体要求），先用 pi_compact_recall 召回相关历史，再执行。",
         "• 当前会话结构化摘要是原文摘录索引，不是结论；关键细节请按 entry ID 用 pi_compact_recall 核实。",
         "• 用户说'继续'时：根据上下文判断任务是什么；若不清楚或缺少信息，先召回或询问。",
-        "• 长期记忆（用户通过 /remember 写入）用 pi_memory_search；压缩 checkpoint 是指针而非摘要。",
+        "• 长期记忆（用户通过 /remember 写入）用 pi_memory_search。checkpoint 中带 entryId 的交接项仅供回查。",
       ].filter(Boolean).join("\n");
     }
 
@@ -525,7 +543,23 @@ export const registerHooks = (pi: ExtensionAPI): void => {
       const records = recordsBeforeCut(branch, keptEntryId);
       // 准备阶段只计算。窗口与派生记忆在宿主确认提交之后才持久化。
       // 窗口 ID 此时尚未确认，传入 undefined；session_compact 成功后才写入最终 windowId。
-      const ledger = renderLedger(records, event.reason, keptEntryId, config.summaryMaxChars);
+      let evidence;
+      const sessionId = sessionIdOf(ctx);
+      if (sessionId && config.sessionSummary.enabled && config.sessionSummary.inject) {
+        const parentIds = compactionIdsOf(branch);
+        let previous: SessionSummaryEvent | undefined;
+        if (parentIds.length) {
+          try {
+            previous = readInjectionSummary(ctx.cwd, sessionId, parentIds);
+          } catch {
+            // 父摘要不可读时仍交接当前窗口的投影证据。
+          }
+        }
+        evidence = buildHandoff(records, previous?.evidence ?? [], config.sessionSummary.maxEvidence).evidence;
+      }
+      const ledger = renderLedger(records, event.reason, keptEntryId, config.summaryMaxChars, {
+        evidence, handoffMaxChars: config.sessionSummary.maxChars,
+      });
       const details = buildDetails(records, event.reason, keptEntryId, ledger.omitted, ledger.text.length, config.summaryMaxChars, undefined, ledger.sourceHash);
       details.isSplitTurn = keptEntryId === proposedKeptEntryId ? isSplitTurn : isSplitAt(branch, keptEntryId);
       if (config.debug) {
@@ -591,10 +625,7 @@ export const registerHooks = (pi: ExtensionAPI): void => {
       if (config.sessionSummary.enabled && sessionId) {
         const summaryStartedAt = Date.now();
         try {
-          const currentCompactionIds = branch
-            .filter((item) => item.type === "compaction" && item.id !== entry.id && (item as any).details?.compactor === "pi-compact")
-            .map((item) => item.id)
-            .filter((id): id is string => typeof id === "string");
+          const currentCompactionIds = compactionIdsOf(branch).filter((id) => id !== entry.id);
           const previous = sessionSummaryForBranch(ctx.cwd, sessionId, currentCompactionIds);
           const summary = appendSessionSummary({
             cwd: ctx.cwd,
@@ -604,6 +635,7 @@ export const registerHooks = (pi: ExtensionAPI): void => {
             sourceHash: details.sourceHash,
             records,
             maxEvidence: config.sessionSummary.maxEvidence,
+            handoff: checkpointHandoff(entry.summary),
             createdAt: entry.timestamp,
           });
           if (config.debug) {

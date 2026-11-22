@@ -4,7 +4,7 @@
 
 面向 [Pi](https://pi.dev/) 的长期记忆、确定性 session 压缩与精确历史召回扩展。
 
-`pi-compact` 的核心是长期记忆。压缩负责窗口容量管理：历史可恢复，长期记忆在多次压缩、重启和 context window 切换后仍可重建，并通过工具按需查询。扩展不调用 LLM；确定性 checkpoint 仍只包含指针和审计元数据，另有当前 session 专属的规则化工作摘要，从原文提取并附 entry ID，可用于恢复脉络但不代表语义结论。原始 session entries 始终是事实来源，可通过召回工具重新读取。
+`pi-compact` 的核心是长期记忆。压缩负责窗口容量管理：历史可恢复，长期记忆在多次压缩、重启和 context window 切换后仍可重建，并通过工具按需查询。扩展不调用 LLM；默认生成带交接包的 checkpoint，让压缩后的第一次模型请求直接获得用户要求、最近验证的摘录和来源 entry ID。会话摘要保留可搜索的证据。原始 session entries 始终是事实来源，可通过召回工具重新读取。
 
 ## 功能
 
@@ -12,7 +12,7 @@
 - 用户通过 `/remember`、`/memories`、`/forget` 写入权威记忆；模型只能提出 provisional 提议，不会自动变成 active 或 pinned。
 - 模型通过工具按需查询历史。压缩成功后，扩展从本次压缩涉及的 primary 原始记录中生成 session 隔离的结构化工作摘要，保留摘录、文件和 entry ID；摘要仅沿当前分支的压缩链累积，可在 `before_agent_start` 注入当前 session，也可通过召回工具搜索。它是原文索引，不是语义推断或验证结论。扩展不注册 `context` hook。权威长期记忆仍只注入用户通过 `/remember` 写入的 pinned/active 记录。
 - 接管 Pi 原生的 `/compact` 命令，以及普通的 `manual`、`threshold` 和 `overflow` compaction。
-- 使用 Pi 自己计算的压缩边界、token accounting、持久化和恢复流程；checkpoint 是确定性指针/审计内容，不是 primary memory。
+- 使用 Pi 自己计算的压缩边界、token accounting、持久化和恢复流程；checkpoint 携带审计元数据和有界的历史交接项。
 - 记录 WindowManifest（windowId、父窗口、保留边界、sourceCount、sourceHash、previousHash）。
 - 在压缩前检查工具调用与工具结果是否完整配对；发现不安全边界时优先回退到更早的安全边界，找不到任何安全边界才取消本次接管，避免破坏上下文。
 - 生成确定性的事件 ledger，不把规则提取结果伪装成目标、决策或已完成任务。规则派生只提取文件、命令、退出码、测试计数等不需要语义推断的字段，并带 provenance。
@@ -24,7 +24,7 @@
 
 ## 安装
 
-当前源码要求 Pi `>=0.87.1`；开发与集成测试固定在 `1.4.0`；该版本要求 Node.js `>=22.19.0`。以下内容假设该仓库位于 `github.com/DavidEasden/pi-compact`。已发布的 `v0.8.3` 与当前源码一致。
+当前源码要求 Pi `>=0.87.1`；开发与集成测试固定在 `1.6.0`；该版本要求 Node.js `>=22.19.0`。以下内容假设该仓库位于 `github.com/DavidEasden/pi-compact`。本文描述当前工作树的行为。
 
 Pi package 会执行扩展代码，请在安装前审查源代码。
 
@@ -188,8 +188,8 @@ pi install -l /absolute/path/to/pi-compact
 | `history.excludeInContext` | `true` | 旧自动召回去重开关，当前无运行时作用 |
 | `window.manifest` | `true` | 压缩成功提交后是否写入 WindowManifest 与窗口事件日志；取消不写入 |
 | `sessionSummary.enabled` | `true` | 是否在成功压缩后生成当前 session 的确定性工作摘要，并允许摘要工具查询 |
-| `sessionSummary.inject` | `true` | 是否把当前分支已提交摘要注入当前 session 的系统提示；不会跨 session 注入 |
-| `sessionSummary.maxChars` | `6000` | 自动注入摘要的最大字符数；按完整 JSON 证据项裁剪 |
+| `sessionSummary.inject` | `true` | 开启时把交接包写入新 checkpoint，并在新请求开始时补充当前分支的其他证据。关闭时新 checkpoint 使用指针格式，已提交的 session 历史保持原样 |
+| `sessionSummary.maxChars` | `6000` | 交接包和后续补充摘要共享的字符预算，按完整 JSON 项裁剪 |
 | `sessionSummary.maxEvidence` | `80` | 每个 session 摘要最多保留的原文证据项数量，最少为 2，以保留初始用户请求和近期证据 |
 
 也接受扁平别名，例如 `memoryEnabled`、`memoryHintMaxChars`、`historyAutoRecallPrimaryOnly`、`windowManifest`。嵌套对象优先。数值配置必须是正安全整数；`sessionSummary.maxEvidence` 最少为 `2`。`summaryMaxChars`、`autoRecallMaxChars`、`recallMaxResults`、`recallMaxChars`、`memory.hintMaxChars`、`sessionSummary.maxChars`、`sessionSummary.maxEvidence` 的上限依次为 `100000`、`50000`、`30`、`100000`、`50000`、`30000`、`500`；超过上限的合法值会被截断，非法值会回退到默认值；未知配置项会被忽略。字符预算不是 token 预算。默认策略：记忆开启、模型提议仅 provisional；历史和摘要可通过工具按需查询，自动注入仅限有预算的 session 摘录索引及用户确认的 pinned/active 记忆。旧注入配置不能重新启用已移除的 `context` hook。
@@ -293,7 +293,7 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 
 示例中的 entry ID 是占位符，请使用召回结果中显示的真实 ID。
 
-摘要由规则从当前 session 的 primary 原始记录中提取，只记录摘录、类别、文件和来源 entry ID，不推断工作完成状态、测试结果含义或用户偏好。摘要沿当前分支的父压缩事件累计；不同 session 使用独立的哈希命名日志。需要完整内容时，按摘要给出的 entry ID 读取原文。
+摘要由规则从当前 session 的 primary 原始记录中提取，记录摘录、类别、文件、可见的命令与工具报告状态，并保留来源 entry ID，不推断工作完成状态、测试结果含义或用户偏好。摘要沿当前分支的父压缩事件累计；不同 session 使用独立的哈希命名日志。需要完整内容时，按摘要给出的 entry ID 读取原文。
 
 指定 `ids` 后，按 ID 选择记录并应用 `scope` 和 `limit`，忽略关键词、`file`、`kind` 和 `page`；结果按 session 原有顺序返回。未指定 ID 时，需要关键词或 `file`（`action` 为 `list` 除外），空查询或仅指定 `kind` 不会列出全部历史。
 
@@ -325,7 +325,7 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 
 ## 历史与记忆的按需查询
 
-当前版本不注册 `context` hook，也不自动注入完整历史正文。`before_agent_start` 将压缩指针、当前 session 当前分支的结构化工作摘要，以及在 `memory.pinnedInjection` 开启时用户写入的 pinned/active 权威记忆集中放入末尾的 `pi_compact_context` 系统提示 section，避免动态内容改变通用 rules 与其后的静态前缀。摘要仅含规则提取的 primary 记录摘录、文件列表和 entry ID；以 JSON 数据形式标明不可信，受 `sessionSummary.maxChars` 限制。provisional、规则派生与模型提议长期记忆永不作为权威记忆注入。历史细节仍可通过 `pi_compact_recall` 原文回查。该布局有助于保留稳定前缀，但 provider 是否及如何缓存仍由 provider 决定。
+当前版本不注册 `context` hook，也不自动注入完整历史正文。`before_agent_start` 将压缩指针、当前 session 当前分支的结构化工作摘要，以及在 `memory.pinnedInjection` 开启时用户写入的 pinned/active 权威记忆集中放入末尾的 `pi_compact_context` 系统提示 section，避免动态内容改变通用 rules 与其后的静态前缀。系统提示仅补充当前 checkpoint 尚未覆盖的证据。历史摘录标记为不可信数据，并受 `sessionSummary.maxChars` 限制。provisional、规则派生与模型提议长期记忆永不作为权威记忆注入。历史细节仍可通过 `pi_compact_recall` 原文回查。该布局有助于保留稳定前缀，但 provider 是否及如何缓存仍由 provider 决定。
 
 模型调用 `pi_compact_recall` 时只搜索当前 branch；active lineage 无法取得时不会扩大到整个 session。用户可在 `/pi-compact-recall` 命令中显式指定 `scope:all` 查看其他 branch。工具返回内容会作为普通工具结果进入模型上下文，UI 命令返回内容只显示在界面中。
 
@@ -339,12 +339,12 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 
 1. 使用 Pi 提供的 `firstKeptEntryId` 作为保留边界，包括无上下文消息的元数据和被 `context_edit` 省略的条目。
 2. 使用 Pi 提交前的 context projection，将边界之前的可见消息转换成带 ID 的审计记录。`context_edit` 的省略会影响 checkpoint 的计数和哈希，替换会影响派生记忆使用的投影记录内容；原始 entry 仍可通过显式召回回放。
-3. 生成只含 `compactor`、`sourceCount`、`sourceHash` 的确定性 checkpoint；不复制历史正文，checkpoint 不是 primary memory。
+3. 生成包含 `compactor`、`sourceCount`、`sourceHash`、`keptEntryId` 的 checkpoint。当 `sessionSummary.enabled` 和 `sessionSummary.inject` 开启且可识别 session 时，在 `handoff.items` 中优先交接初始要求、范围更正、用户决定和最近验证。每项带来源 `entryId`，配对的工具结果还可用 `callEntryId` 核对调用参数。长日志优先摘取诊断行和末尾统计。带交接包的完整 JSON 上限为 `min(3000, summaryMaxChars, sessionSummary.maxChars)` 个字符，含转义。预算紧张时先缩短摘录，再减少条目，最后退回指针。
 4. 保存 `sourceEntryIds`、`sourceHash`、`sourceRecordCount`、`keptEntryId`、`omittedRecordCount`、`checkpointChars`、`summaryMaxChars`、`isSplitTurn`、`estimatedTokensAfter`（字符数 / 4 向上取整，不是 provider usage）。扩展不会伪造计费 `usage`；Pi 会自行计算包含完整上下文的压缩后估算值。
 5. 使用 Pi 1.4.0 的 `buildSessionProjection()` 预演候选 compaction，检查应用 `context_edit` 省略与替换后的保留尾部。结果必须跟在对应调用之后，普通调用必须有结果；已被 checkpoint 替换的前缀不阻塞压缩。边界不安全时在当前 compaction window 内逐个预演更早边界；没有安全边界、无法构造投影或请求中止时取消，不落回 LLM 摘要。Pi 的 `error`、`aborted` assistant 终态允许无结果调用。安全校验通过后，checkpoint 生成出错会降级为指针型 JSON；回退后重新计算 `isSplitTurn`。
 6. Pi 提交 compaction 并发出成功事件后，才在同一文件锁中生成窗口清单并写入 `.pi/pi-compact/windows.jsonl`；窗口 ID 绑定 sessionId 与实际 compaction entry，重复事件不会重复写入。规则派生记忆也在成功后写入。失败或取消不会留下窗口及派生记录。旧 checkpoint 中的 `details.window` 仍可读取，新清单以窗口日志为准。
 
-原始 session entries 是历史事实来源；结构化会话摘要是从 primary 记录生成的确定性摘录索引，带来源 entry IDs 和源哈希，不做语义推断，也不验证原文陈述。用户写入的 memory log 才是长期权威记忆事实来源。checkpoint 只保存计数和哈希，不是原文备份。图片等非文本内容在文本提取中仅显示占位信息。
+原始 session entries 是历史事实来源；结构化会话摘要是从 primary 记录生成的确定性摘录索引，带来源 entry IDs 和源哈希，不做语义推断，也不验证原文陈述。用户写入的 memory log 才是长期权威记忆事实来源。交接包随 Pi 的 compaction entry 保存。v3 会话摘要日志同时记录已提交的交接包和证据增量，兼容读取 v1 快照和 v2 增量。图片等非文本内容在文本提取中仅显示占位信息。
 
 扩展不删除原始 session entries，也不建立独立备份；原文仍依赖 Pi 的 session 存储。有限上下文不能同时展示全部历史。
 
@@ -396,7 +396,8 @@ src/status.ts            只读 /pi-compact-status 诊断
 src/core/content.ts      消息文本、文件、thinking 分离和片段边界
 src/core/auto-recall.ts  旧自动召回门控纯函数，未接入运行时
 src/core/lock.ts         同步日志锁、owner-token 回收、跨平台启动时间身份
-src/core/ledger.ts       确定性 checkpoint 与 details
+src/core/handoff.ts      分支证据提取与交接优先级
+src/core/ledger.ts       有界交接 checkpoint 与审计 details
 src/core/session.ts      session entry 转换、sourceClass、搜索和原文回放
 src/core/jsonl.ts        损坏安全的 JSONL 读写
 src/core/projector.ts    记忆事件纯函数投影

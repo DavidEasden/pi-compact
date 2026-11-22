@@ -1,22 +1,65 @@
 import type { CompactionDetails, CompactReason, HistoryRecord } from "../types.ts";
 import { estimateTokensFromChars } from "./content.ts";
 import { hashRecords } from "./session.ts";
+import { encodeHistoryData, evidenceExcerpt, isHandoffManifest, HANDOFF_TRUST, rankedEvidence } from "./handoff.ts";
+import type { HandoffItem, HandoffManifest, SessionEvidence } from "./handoff.ts";
 
-/**
- * checkpoint 只保留计数、哈希和扩展生成的结构化元数据（方案 C）。
- * 正文、路径、用户数据等不可信文本均不进入 summary；windowId/keptEntryId 均为扩展生成，不复制历史内容。
- * 保留调用签名以兼容现有调用方；旧 header 参数不再渲染。
- */
+const HANDOFF_LIMIT = 3000;
+
+/** 只从已提交的有限 checkpoint 取回实际送达的交接项，兼容旧指针与小预算降级。 */
+export const checkpointHandoff = (summary: unknown): HandoffManifest | undefined => {
+  if (typeof summary !== "string" || summary.length > HANDOFF_LIMIT) return undefined;
+  try {
+    const data = JSON.parse(summary);
+    const handoff = data?.handoff;
+    if (data?.compactor === "pi-compact" && isHandoffManifest(handoff)) {
+      return handoff;
+    }
+  } catch { /* 老 checkpoint 可以是非 JSON 文本。 */ }
+  return undefined;
+};
+
+const renderHandoff = (pointer: Record<string, unknown>, evidence: SessionEvidence[], budget: number): string | undefined => {
+  const ranked = rankedEvidence(evidence).filter(({ slot }) => slot !== "recent");
+  const order = new Map(evidence.map((item, index) => [item.entryId, index]));
+  const encode = (count: number, width: number): string => {
+    // 优先级决定哪些项入选，呈现顺序沿分支时间线，避免旧约束被误读成最新更正。
+    const selected = ranked.slice(0, count).sort((a, b) => order.get(a.item.entryId)! - order.get(b.item.entryId)!);
+    const items = selected.map(({ item, slot }): HandoffItem => {
+      const files = item.files.filter((file) => file.length <= Math.min(width, 240)).slice(0, 2);
+      return {
+        slot, kind: item.kind, entryId: item.entryId,
+        excerpt: slot === "file" ? "" : evidenceExcerpt(item.excerpt, width, item.kind, item.isCheck),
+        ...(files.length ? { files } : {}),
+        ...(item.command && width ? { command: evidenceExcerpt(item.command, width, "command") } : {}),
+        ...(item.callEntryId ? { callEntryId: item.callEntryId } : {}),
+        ...(item.exitCode !== undefined ? { exitCode: item.exitCode } : {}),
+        ...(item.isError !== undefined ? { isError: item.isError } : {}),
+      };
+    });
+    return encodeHistoryData({ ...pointer, handoff: { version: 1, trust: HANDOFF_TRUST, items } });
+  };
+  // 优先让目标、更正和最近验证都有可读摘录。极小预算下保留其来源 ID。
+  for (let count = ranked.length; count > 0; count--) {
+    for (const width of [360, 180, 90, ...(count <= 3 ? [48, 0] : [])]) {
+      const text = encode(count, width);
+      if (text.length <= budget) return text;
+    }
+  }
+  return undefined;
+};
+
+/** 预算按最终转义文本计算，只接纳完整条目。 */
 export const renderLedger = (
   records: HistoryRecord[],
   _reason: CompactReason,
   keptEntryId: string,
   maxChars: number,
-  options?: { extraHeaderLines?: string[]; windowId?: string },
+  options?: { extraHeaderLines?: string[]; windowId?: string; evidence?: SessionEvidence[]; handoffMaxChars?: number },
 ): { text: string; omitted: number; sourceHash: string } => {
   const omitted = new Set(records.map((record) => record.entryId)).size;
   const sourceHash = hashRecords(records);
-  // windowId 和 keptEntryId 均为扩展自身生成的标识符，不包含任何历史正文。
+  // 审计指针对无交接数据和小预算同样可用。
   const payload: Record<string, unknown> = {
     compactor: "pi-compact",
     sourceCount: omitted,
@@ -24,8 +67,11 @@ export const renderLedger = (
     keptEntryId,
   };
   if (options?.windowId) payload.windowId = options.windowId;
-  const text = JSON.stringify(payload);
-  // 不截断 JSON，也不在预算不足或异常时回填历史正文或行为提示词。
+  let text = encodeHistoryData(payload);
+  if (options?.evidence?.length) {
+    const budget = Math.min(maxChars, HANDOFF_LIMIT, options.handoffMaxChars ?? HANDOFF_LIMIT);
+    if (text.length < budget) text = renderHandoff(payload, options.evidence, budget) ?? text;
+  }
   return { text: text.length <= maxChars ? text : maxChars >= 2 ? "{}" : "", omitted, sourceHash };
 };
 

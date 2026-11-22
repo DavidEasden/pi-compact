@@ -69,6 +69,70 @@ test("Pi SDK：元数据边界的 overflow retry 实际恢复", async () => {
   } finally { h.close(); }
 });
 
+for (const reason of ["overflow", "threshold"]) {
+  test(`Pi SDK：${reason} 后首次请求和下一轮请求均携带一份可回查的交接包`, async () => {
+    const payloads = [];
+    let starts = 0;
+    const h = await createHarness({
+      contextWindow: 12000, systemPrompt: null, compaction: { enabled: true, keepRecentTokens: 200, reserveTokens: 4000 },
+      observe: (pi) => pi.on("before_agent_start", () => { starts++; }),
+      after: (pi) => pi.on("before_provider_request", (event) => { payloads.push(structuredClone(event.payload)); }),
+      customTools: [{
+        name: "testlog", label: "读取日志", description: "返回本地测试日志", parameters: { type: "object", properties: {} },
+        async execute() { return { content: [{ type: "text", text: "日志记录".repeat(12000) }], details: {} }; },
+      }],
+    });
+    try {
+      const goal = "为解析器恢复旧版清单读取能力";
+      const correction = "范围更正：只改解析器，保留旧接口";
+      const diagnostic = "FAIL parser.test.ts:73";
+      const goalId = h.sm.appendMessage(user(goal));
+      const correctionId = h.sm.appendMessage(user(correction));
+      const resultId = h.sm.appendMessage({
+        role: "bashExecution", command: "npm test", output: "进度日志\n".repeat(220) + diagnostic,
+        exitCode: 1, cancelled: false, truncated: false, timestamp: Date.now(),
+      });
+      h.sm.appendMessage({ ...assistant("背景资料".repeat(6000)), usage: usage(10) });
+      h.sm.appendMessage(user("请复核")); h.sm.appendMessage({ ...assistant("准备"), usage: usage(10) });
+      h.sync();
+      const capture = (response) => async (context, options) => {
+        await options.onPayload?.({ messages: context.messages }, options.model);
+        return response;
+      };
+      h.queue(
+        capture(reason === "overflow" ? assistant("", { stopReason: "error", errorMessage: "prompt is too long" })
+          : assistant(toolCall("testlog", {}, "threshold-log"), { stopReason: "toolUse" })),
+        capture(assistant("收到")), capture(assistant("继续")),
+      );
+      await h.session.prompt("继续当前任务");
+      assert.equal(starts, 1);
+      assert.equal(payloads.length, 2);
+      assert.ok(h.events.some((event) => event.type === "compaction_end" && event.reason === reason));
+      await h.session.prompt("继续");
+      assert.equal(payloads.length, 3);
+      for (const { messages } of payloads.slice(1)) {
+        const bodies = messages.filter((message) => message.role === "user")
+          .flatMap((message) => Array.isArray(message.content) ? message.content.map((part) => part.text ?? "") : [message.content]);
+        const json = bodies.find((body) => body.includes("<summary>"))?.split("<summary>")[1].split("</summary>")[0];
+        assert.ok(json, "交接包必须出现在 provider 实际接收的 checkpoint");
+        const { handoff } = JSON.parse(json);
+        assert.deepEqual(handoff.items.filter((item) => item.entryId === goalId).map((item) => item.excerpt), [goal]);
+        assert.ok(handoff.items.some((item) => item.entryId === correctionId && item.excerpt === correction));
+        const observed = handoff.items.find((item) => item.entryId === resultId);
+        assert.equal(observed.exitCode, 1);
+        assert.equal(observed.command, "npm test");
+        assert.ok(observed.excerpt.includes(diagnostic));
+        for (const marker of [goal, correction, diagnostic]) assert.equal(JSON.stringify(messages).split(marker).length - 1, 1);
+      }
+      const first = h.compactions()[0];
+      assert.deepEqual(sessionSummaryRows(h.cwd).find((row) => row.compactionEntryId === first.id).handoff, JSON.parse(first.summary).handoff);
+      const recalled = await h.tool("pi_compact_recall").execute("check-id", { action: "read", entryIds: [resultId], raw: true }, new AbortController().signal);
+      assert.ok(recalled.content[0].text.includes(diagnostic));
+      assert.deepEqual(h.errors, []);
+    } finally { h.close(); }
+  });
+}
+
 test("Pi 1.4.0：被省略的 toolResult 切点原样提交，恢复后无孤立工具调用", async () => {
   const h = await createHarness({ persistent: true });
   try {

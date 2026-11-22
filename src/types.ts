@@ -64,6 +64,8 @@ export interface HistoryRecord {
   toolCallIds: string[];
   sourceOrdinal: number;
   raw: unknown;
+  /** 生成这条记录的可见消息。交接摘录只使用投影内容和操作状态。 */
+  message?: MessageLike;
   sourceClass: SourceClass;
   customType?: string;
   thinkingText?: string;
