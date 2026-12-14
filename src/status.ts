@@ -2,7 +2,7 @@ import { statSync } from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "./config.ts";
 import { readJsonl } from "./core/jsonl.ts";
-import { runtimeStats } from "./core/runtime-stats.ts";
+import { cacheRate, providerStats, runtimeStats } from "./core/runtime-stats.ts";
 import { memoryLogPath, readMemoryEvents, readWindowEvents, windowLogPath } from "./core/store.ts";
 import { readSessionSummaryEvents, sessionSummaryLogPath } from "./core/summary.ts";
 
@@ -55,6 +55,13 @@ export const registerStatus = (pi: ExtensionAPI): void => {
       const memoryRows = readJsonl(memoryPath).length;
       const windowRows = readJsonl(windowPath).length;
 
+      const rows = sessionId ? providerStats(ctx.cwd, sessionId) : [];
+      const providerLines = rows.map(({ provider, model, windowId, window, total, first, second, steady }) => [
+        `provider(session): ${provider}/${model} requests=${total.requests} rate=${cacheRate(total)} read=${total.read} input=${total.input} write=${total.write}`,
+        `  window=${windowId || "initial"} rate=${cacheRate(window)} first=${cacheRate(first)} second=${cacheRate(second)} steady=${cacheRate(steady)}`,
+        `  avgNew=${((total.input + total.write) / total.requests).toFixed(1)} writeCost=${total.priced === total.requests ? total.writeCost.toFixed(6) : "无数据"}`,
+      ].join("\n"));
+      const { read, recall } = runtimeStats;
       const text = [
         "pi-compact status",
         `enabled=${config.enabled} memory=${config.memory.enabled} summary=${config.sessionSummary.enabled} debug=${config.debug}`,
@@ -62,6 +69,9 @@ export const registerStatus = (pi: ExtensionAPI): void => {
         `windows: events=${windowEvents.length}/${windowRows} bytes=${formatBytes(fileSize(windowPath))}`,
         `summary: session=${sessionId ? "yes" : "none"} events=${summaryEvents.length} evidence=${currentSummary?.evidence.length ?? 0} bytes=${formatBytes(summaryPath ? fileSize(summaryPath) : 0)}`,
         `injection(process): hits=${runtimeStats.injection.hits} misses=${runtimeStats.injection.misses} lastChars=${runtimeStats.injection.lastChars} lastTokens=${runtimeStats.injection.lastTokens} lastAt=${runtimeStats.injection.lastAt ?? "never"}`,
+        `read(process): hits=${read.hits} misses=${read.misses} rejected=${read.rejected} evictions=${read.evictions} incremental=${read.incremental}`,
+        `recall(process): injected=${recall.injected} estimatedTokens=${recall.tokens} indexed=${recall.indexed} reused=${recall.reused}`,
+        ...(providerLines.length ? providerLines : ["provider(session): 无样本"]),
         `compact(process): reason=${runtimeStats.compact.lastReason ?? "none"} commitMs=${runtimeStats.compact.lastDurationMs ?? "-"} records=${runtimeStats.compact.lastRecords ?? "-"} checkpointChars=${runtimeStats.compact.lastCheckpointChars ?? "-"} derivedCreated=${runtimeStats.compact.lastDerivedCreated ?? "-"} lastAt=${runtimeStats.compact.lastAt ?? "never"}`,
       ].join("\n");
       ctx.ui?.notify?.(text, "info");

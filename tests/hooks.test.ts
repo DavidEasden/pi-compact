@@ -15,7 +15,7 @@ import type { SessionEntryLike } from "../src/types.ts";
 type Handler = (event: any, ctx: any) => any;
 
 const promptOptions = () => ({ promptGuidelines: [] as string[], sections: {} as Record<string, string> });
-const piCompactContext = (options: ReturnType<typeof promptOptions>): string => options.sections.pi_compact_context ?? "";
+const piCompactContext = (options: ReturnType<typeof promptOptions>): string => [options.sections.pi_compact_authority, options.sections.pi_compact_context].filter(Boolean).join("\n");
 
 const createHarness = () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-compact-hooks-"));
@@ -538,6 +538,9 @@ test("before_agent_start 注入 author=user pinned/active 记忆（方案 B）�
     assert.notEqual(added, "");
     assert.deepEqual(systemPromptOptions.promptGuidelines, []);
     assert.match(added, /pnpm/);
+    assert.match(systemPromptOptions.sections.pi_compact_authority, /pnpm/);
+    assert.doesNotMatch(systemPromptOptions.sections.pi_compact_context, /pnpm|est\. tokens/);
+    assert.deepEqual(Object.keys(systemPromptOptions.sections).slice(-2), ["pi_compact_authority", "pi_compact_context"]);
   } finally {
     rmSync(harness.cwd, { recursive: true, force: true });
   }
