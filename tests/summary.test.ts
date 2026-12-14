@@ -116,7 +116,7 @@ test("摘要渲染在多个预算下都不超预算并正确标记省略数", as
   assert.ok(small.evidence.some((item: { entryId: string }) => item.entryId === "u0"), "应优先保留最早用户请求");
 }));
 
-test("summary v4 保存证据增量并重建完整累积", async () => withTemp((cwd) => {
+test("summary v5 保存证据增量、入选顺序并重建完整累积", async () => withTemp((cwd) => {
   const first = appendSessionSummary({
     cwd, sessionId: "session-a", compactionEntryId: "cp1", sourceHash: "h1",
     records: [record("u1", "第一段", 0), record("a1", "第一段回复", 1, { kinds: ["assistant"] })],
@@ -129,7 +129,8 @@ test("summary v4 保存证据增量并重建完整累积", async () => withTemp(
   assert.deepEqual(second.evidence.map((item) => item.entryId), ["u1", "a1", "u2", "a2"]);
   const lines = readFileSync(sessionSummaryLogPath(cwd, "session-a"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
   assert.equal(lines.length, 2);
-  assert.equal(lines[1].version, 4);
+  assert.equal(lines[1].version, 5);
+  assert.deepEqual(lines[1].selectedIds, ["u1", "a1", "u2", "a2"]);
   assert.equal(lines[1].evidence, undefined);
   assert.deepEqual(lines[1].evidenceAdded.map((item: { entryId: string }) => item.entryId), ["u2", "a2"]);
   assert.ok(JSON.stringify(lines[1].evidenceAdded).length < JSON.stringify(second.evidence).length);
@@ -139,7 +140,31 @@ test("summary v4 保存证据增量并重建完整累积", async () => withTemp(
   ]);
 }));
 
-test("v2 仍按旧规则重放，v4 追加后只继承所选分支", async () => withTemp((cwd) => {
+test("v3、v4 沿用旧排序，v5 固定入选来源并拒绝越过父分支", async () => withTemp((cwd) => {
+  const sessionId = "versions";
+  const path = sessionSummaryLogPath(cwd, sessionId);
+  mkdirSync(dirname(path), { recursive: true });
+  const evidenceAdded = ["goal", "No subas datos.", "latest"].map((excerpt, i) =>
+    ({ entryId: String(i), kind: "user", ordinal: i, excerpt, files: [] }));
+  for (const version of [3, 4]) {
+    const body = { seq: 1, version, handoff: null, createdAt: "2026-01-01", sessionIdHash: createHash("sha256").update(sessionId).digest("hex"),
+      compactionEntryId: "old", parentCompactionEntryId: "", sourceHash: "h", sourceEntryIds: ["0", "1", "2"],
+      evidenceAdded, maxEvidence: 2, previousHash: "" };
+    const { handoff, ...old } = body;
+    const row = { ...old, hash: stableHash(body) };
+    writeFileSync(path, JSON.stringify(row) + "\n");
+    assert.deepEqual(readSessionSummaryEvents(cwd, sessionId)[0].evidence.map((item) => item.entryId), ["0", "2"]);
+    const next = appendSessionSummary({ cwd, sessionId, compactionEntryId: "new", parentCompactionEntryId: "old", sourceHash: "new",
+      maxEvidence: 2, records: [record("3", "新请求", 0)] });
+    assert.deepEqual(readSessionSummaryEvents(cwd, sessionId)[1], next);
+    const bad = { ...old, seq: 2, version: 5, compactionEntryId: "bad", parentCompactionEntryId: "old",
+      evidenceAdded: [], sourceEntryIds: [], previousHash: row.hash, selectedIds: ["1"] };
+    writeFileSync(path, [row, { ...bad, hash: stableHash({ ...bad, handoff }) }].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    assert.equal(readSessionSummaryEvents(cwd, sessionId).length, 1);
+  }
+}));
+
+test("v2 仍按旧规则重放，v5 追加后只继承所选分支", async () => withTemp((cwd) => {
   const sessionId = "v2-session";
   const base = {
     version: 2, createdAt: "2024-01-01T00:00:00Z", sessionIdHash: createHash("sha256").update(sessionId).digest("hex"),
@@ -165,7 +190,7 @@ test("v2 仍按旧规则重放，v4 追加后只继承所选分支", async () =>
   assert.equal(right.previousHash, left.hash);
 }));
 
-test("summary 读取兼容旧 v1 完整快照行并可继续追加 v4", async () => withTemp((cwd) => {
+test("summary 读取兼容旧 v1 完整快照行并可继续追加 v5", async () => withTemp((cwd) => {
   const sessionId = "legacy-session";
   const evidence = [{ entryId: "u1", ordinal: 0, kind: "user", excerpt: "旧格式证据", files: [] }];
   const row = {

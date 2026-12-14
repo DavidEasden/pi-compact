@@ -34,8 +34,9 @@ export const sessionSummaryLogPath = (cwd: string, sessionId: string): string =>
 
 interface StoredSessionSummaryEvent {
   seq: number;
-  /** v1 保存快照，v2 按首尾合并增量，v3 按原交接优先级合并，v4 分类保留并合并重复读取。 */
-  version?: 2 | 3 | 4;
+  /** v1 保存快照，v2 按首尾合并增量，v3 按原交接优先级合并，v4 分类去重，v5 固定入选来源。 */
+  version?: 2 | 3 | 4 | 5;
+  selectedIds?: string[];
   handoff?: HandoffManifest;
   createdAt: string;
   sessionIdHash: string;
@@ -63,6 +64,7 @@ const hashable = (event: StoredSessionSummaryEvent): unknown => {
       sourceHash: event.sourceHash,
       sourceEntryIds: event.sourceEntryIds,
       evidenceAdded: event.evidenceAdded ?? [],
+      ...(event.version === 5 ? { selectedIds: event.selectedIds } : {}),
       maxEvidence: event.maxEvidence,
       previousHash: event.previousHash,
     };
@@ -84,7 +86,7 @@ const hashable = (event: StoredSessionSummaryEvent): unknown => {
 const isStoredEvent = (value: unknown): value is StoredSessionSummaryEvent => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const event = value as Record<string, unknown>;
-  if (event.version !== undefined && event.version !== 2 && event.version !== 3 && event.version !== 4) return false;
+  if (event.version !== undefined && event.version !== 2 && event.version !== 3 && event.version !== 4 && event.version !== 5) return false;
   if (!Number.isSafeInteger(event.seq)
     || typeof event.createdAt !== "string"
     || typeof event.sessionIdHash !== "string"
@@ -95,6 +97,10 @@ const isStoredEvent = (value: unknown): value is StoredSessionSummaryEvent => {
     || typeof event.previousHash !== "string"
     || typeof event.hash !== "string") return false;
   if (event.version !== undefined) {
+    if (event.version === 5 && (!Array.isArray(event.selectedIds)
+      || !event.selectedIds.every((id) => typeof id === "string")
+      || event.selectedIds.length > (event.maxEvidence as number)
+      || new Set(event.selectedIds).size !== event.selectedIds.length)) return false;
     if (event.version !== 2 && event.handoff !== undefined && !isHandoffManifest(event.handoff)) return false;
     return Number.isSafeInteger(event.maxEvidence) && (event.maxEvidence as number) >= 1
       && Array.isArray(event.evidenceAdded) && event.evidenceAdded.every(validEvidence);
@@ -122,7 +128,7 @@ const toEvent = (row: StoredSessionSummaryEvent, evidence: SessionEvidence[]): S
   sourceHash: row.sourceHash,
   sourceEntryIds: row.sourceEntryIds,
   evidence,
-  ...((row.version === 3 || row.version === 4) && row.handoff ? { handoff: row.handoff } : {}),
+  ...((row.version !== undefined && row.version >= 3) && row.handoff ? { handoff: row.handoff } : {}),
   previousHash: row.previousHash,
   hash: row.hash,
 });
@@ -139,7 +145,14 @@ const replaySummaries = (rows: unknown[], sessionIdHash: string, previous: Sessi
       const maxEvidence = Math.max(1, row.maxEvidence ?? 1);
       const parent = row.parentCompactionEntryId ? byCompaction.get(row.parentCompactionEntryId) : undefined;
       const merged = [...(parent?.evidence ?? []), ...(row.evidenceAdded ?? [])];
-      evidence = row.version === 2 ? selectLegacyEvidence(merged, maxEvidence) : selectEvidence(merged, maxEvidence, row.version === 3);
+      if (row.version === 5) {
+        // 不按当前语言包重新推断；每个来源都必须属于本分支的父证据或新增量。
+        const byId = new Map(merged.map((item) => [item.entryId, item]));
+        if (!row.selectedIds?.every((id) => byId.has(id))) break;
+        evidence = row.selectedIds.map((id) => byId.get(id)!);
+      } else {
+        evidence = row.version === 2 ? selectLegacyEvidence(merged, maxEvidence) : selectEvidence(merged, maxEvidence, row.version);
+      }
     } else {
       evidence = row.evidence ?? [];
     }
@@ -191,7 +204,8 @@ export const appendSessionSummary = (input: {
     const { added, evidence } = buildHandoff(input.records, parent?.evidence ?? [], maxEvidence, input.excerptChars);
     const stored: StoredSessionSummaryEvent = {
       seq: events.length + 1,
-      version: 4,
+      version: 5,
+      selectedIds: evidence.map((item) => item.entryId),
       ...(input.handoff ? { handoff: input.handoff } : {}),
       createdAt: input.createdAt ?? new Date().toISOString(),
       sessionIdHash: sessionKey(input.sessionId),

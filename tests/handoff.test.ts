@@ -53,6 +53,24 @@ test("跨窗保留多条限制、决定和验证，不让读取占位填满证�
   }
 });
 
+test("未知语言以中性原文跨时间保留，重复干扰不吞掉不同版本和否定", () => {
+  const rows = Array.from({ length: 240 }, (_, i) => user("n" + i, "tarkista vaihe " + i));
+  const important = [[2, "Käytä versiota v2.0"], [3, "Älä käytä versiota v2.1"], [90, "Διατήρησε το τοπικό αρχείο"], [160, "שמור את המקור במחשב"]] as const;
+  for (const [i, text] of important) rows[i] = user("u" + i, text);
+  const records = recordsFromEntries(rows);
+  const { evidence } = buildHandoff(records, [], 80);
+  assert.equal(evidence.length, 80);
+  const selected = checkpointHandoff(renderLedger(records, "manual", "tail", 12000, { evidence }).text)!.items;
+  for (const [i, text] of important) {
+    const item = selected.find((x) => x.entryId === "u" + i);
+    assert.equal(item?.slot, "userEvidence");
+    assert.equal(item.excerpt, text);
+  }
+  const repeats = recordsFromEntries(Array.from({ length: 150 }, (_, i) => user("more" + i, "sama viesti")));
+  const next = buildHandoff(repeats, evidence, 80);
+  for (const [i] of important) assert.ok(next.evidence.some((item) => item.entryId === "u" + i));
+});
+
 test("长消息提取多个限制，已展示来源只补充缺失区间", () => {
   const text = "必须支持离线。" + "背景。".repeat(210) + "禁止上传原始内容。" + "描述。".repeat(180) + "保留旧接口。";
   const records = recordsFromEntries([user("goal", text)]);

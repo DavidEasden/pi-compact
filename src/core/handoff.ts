@@ -16,7 +16,7 @@ export interface SessionEvidence {
   isCheck?: true;
 }
 
-const SLOTS = ["initialRequest", "constraint", "request", "decision", "observation", "file", "recent"] as const;
+const SLOTS = ["initialRequest", "constraint", "request", "decision", "observation", "file", "userEvidence", "recent"] as const;
 type Slot = typeof SLOTS[number];
 export type HandoffItem = Pick<SessionEvidence, "entryId" | "kind" | "excerpt" | "command" | "callEntryId" | "exitCode" | "isError"> & {
   slot: Slot;
@@ -179,8 +179,53 @@ const extractEvidence = (records: HistoryRecord[], excerptChars: number): Sessio
   return evidence.filter((item) => !pairedReads.has(item.entryId) || !/^read(?:, read)*$/.test(item.excerpt));
 };
 
-/** 输入为分支时间顺序。先分配不同用途的位置，再用近期证据填余量。 */
-export const rankedEvidence = (items: SessionEvidence[], legacy = false): { item: SessionEvidence; slot: Slot }[] => {
+/** 在独立用户轮次上按时间分桶。只降低重复消息的排名，不合并来源或改写原文。 */
+const sampleUsers = (chronological: SessionEvidence[], quota: number): SessionEvidence[] => {
+  const seen = new Set<string>();
+  const rows = chronological.filter((item) => {
+    const key = JSON.stringify([item.excerpt, item.files]);
+    if (!/\p{L}/u.test(item.excerpt) || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  if (rows.length <= quota) return rows;
+  // 先留住任务开始后的前两次补充，避免反复换窗后采样点整体向近期漂移。
+  const picked = rows.slice(0, Math.min(2, quota));
+  const rest = rows.slice(picked.length);
+  const count = quota - picked.length;
+  const frequency = new Map<string, number>();
+  const signatures = rest.map(({ excerpt }) => {
+    const chars = Array.from(excerpt.slice(0, 96));
+    const grams = new Set(chars.slice(1).map((c, i) => chars[i] + c));
+    for (const gram of grams) frequency.set(gram, (frequency.get(gram) ?? 0) + 1);
+    return grams;
+  });
+  // 二次筛选时同一时间段可能挤入多条不同要求；一半名额按新颖度独立选取。
+  const scores = signatures.map((grams, i) => {
+    let score = rest[i].files.length ? 2 : 0;
+    for (const gram of grams) score += 1 / frequency.get(gram)!;
+    return score / Math.sqrt(1 + grams.size);
+  });
+  const buckets = Math.ceil(count / 2);
+  const selected = new Set<number>();
+  for (let i = 0; i < buckets; i++) {
+    const start = Math.floor(i * rest.length / buckets);
+    const end = Math.floor((i + 1) * rest.length / buckets);
+    let best = start;
+    for (let j = start + 1; j < end; j++) if (scores[j] > scores[best]) best = j;
+    selected.add(best);
+  }
+  const byNovelty = scores.map((_, i) => i).sort((a, b) => scores[b] - scores[a]);
+  for (const i of byNovelty) {
+    if (selected.size >= count) break;
+    selected.add(i);
+  }
+  for (const i of byNovelty) if (selected.has(i)) picked.push(rest[i]);
+  return picked;
+};
+
+/** 旧日志必须按原规则重放。新交接包为未知语言的原文预留约五分之一的位置。 */
+export const rankedEvidence = (items: SessionEvidence[], version: 3 | 4 | 5 = 5, limit = 80): { item: SessionEvidence; slot: Slot }[] => {
   const ranked = new Map<string, { item: SessionEvidence; slot: Slot }>();
   const add = (item: SessionEvidence | undefined, slot: Slot) => {
     if (item && !ranked.has(item.entryId)) ranked.set(item.entryId, { item, slot });
@@ -202,14 +247,18 @@ export const rankedEvidence = (items: SessionEvidence[], legacy = false): { item
   add(constraints[1], "constraint");
   add(recent.find((item) => item.kind === "command" || item.kind === "result"), "observation");
   add(recent.find((item) => item.files.length), "file");
-  if (!legacy) {
+  if (version !== 3) {
     // 先保护核心槽，再按类别轮转；缺失类别自动把空间让给其他证据。
     const explicit = users.filter((item) => CONSTRAINT.test(item.excerpt) || DECISION.test(item.excerpt));
     const tasks = users.filter((item) => !CONTINUE_ONLY.test(item.excerpt));
     const operations = recent.filter((item) => item.isCheck || item.isError || item.exitCode !== undefined);
     const files = recent.filter((item) => item.files.length && item.excerpt !== "[read]" && item.excerpt !== "read");
+    const sampled = version === 5
+      ? sampleUsers(tasks.filter((item) => !ranked.has(item.entryId) && !CONSTRAINT.test(item.excerpt) && !DECISION.test(item.excerpt)).reverse(), Math.ceil(limit / 5))
+      : [];
     for (let i = 0; i < recent.length; i++) {
       for (const item of explicit.slice(i * 2, i * 2 + 2)) add(item, CONSTRAINT.test(item.excerpt) ? "constraint" : "decision");
+      add(sampled[i], "userEvidence");
       add(tasks[i], "recent");
       add(operations[i], "recent");
       add(files[i], "recent");
@@ -220,10 +269,10 @@ export const rankedEvidence = (items: SessionEvidence[], legacy = false): { item
 };
 
 /** 排名用于取舍，落盘与合并仍按分支原顺序，不能用窗口内会归零的 ordinal 跨窗口排序。 */
-export const selectEvidence = (items: SessionEvidence[], limit: number, legacy = false): SessionEvidence[] => {
+export const selectEvidence = (items: SessionEvidence[], limit: number, version: 3 | 4 | 5 = 5): SessionEvidence[] => {
   const byId = [...new Map(items.map((item) => [item.entryId, item])).values()];
   const paths = new Set<string>();
-  const unique = legacy ? byId : byId.reverse().filter((item) => {
+  const unique = version === 3 ? byId : byId.reverse().filter((item) => {
     if (item.excerpt !== "[read]" && !(item.kind === "assistant" && /^read(?:, read)*$/.test(item.excerpt))) return true;
     if (item.kind === "user" || item.isError) return true;
     const path = item.files.join("\n");
@@ -232,7 +281,7 @@ export const selectEvidence = (items: SessionEvidence[], limit: number, legacy =
     return true;
   }).reverse();
   if (unique.length <= limit) return unique;
-  const selected = new Set(rankedEvidence(unique, legacy).slice(0, limit).map(({ item }) => item));
+  const selected = new Set(rankedEvidence(unique, version, limit).slice(0, limit).map(({ item }) => item));
   return unique.filter((item) => selected.has(item));
 };
 
