@@ -19,6 +19,13 @@ test("异常长 ID、哈希和日期也不能突破读取 JSON 的硬预算", ()
   assert.equal(parsed.content, record.content.slice(0, parsed.nextOffset));
 });
 
+test("长记忆展示命中位置，不只返回开头", () => {
+  const content = "历史内容。".repeat(1000) + "回滚 TS2345";
+  const search = formatMemorySearch([{ ...record, content }], { query: "回滚 TS2345" });
+  assert.match(search.text, /回滚 TS2345/);
+  assert.equal(search.truncated, true);
+});
+
 test("无剩余正文的读取正确结束分页，长标题搜索仍标记截断", () => {
   const finished = formatMemoryRead(record, { offset: record.content.length });
   assert.equal(finished.truncated, false);

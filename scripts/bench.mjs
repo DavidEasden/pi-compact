@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { messageFiles } from "../src/core/content.ts";
-import { recordsFromEntries, searchRecords } from "../src/core/session.ts";
+import { indexedBranch, recordsFromEntries, searchRecords } from "../src/core/session.ts";
 import { appendMemoryEvents, readMemoryEvents } from "../src/core/store.ts";
 import { appendSessionSummary, readSessionSummaryEvents, renderSessionSummary } from "../src/core/summary.ts";
 
@@ -33,6 +33,9 @@ const records = recordsFromEntries(entries);
 console.log(`search corpus: entries=${entries.length} chars=${records.reduce((n, record) => n + record.text.length, 0)}`);
 time("recordsFromEntries", () => recordsFromEntries(entries), 5);
 time("searchRecords (1001 entries, 1.6MB toolResult)", () => searchRecords(records, "配置", { maxResults: 8 }), 5);
+
+const manager = {};
+time("同分支索引复查（含分支校验）", () => searchRecords(indexedBranch(manager, entries), "配置", { maxResults: 8 }), 10);
 
 const appendCwd = tempCwd("pi-compact-bench-append-");
 try {

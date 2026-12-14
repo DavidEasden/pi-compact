@@ -271,7 +271,7 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   return unique.slice(start, pageLimit).map((hit) => {
     const matched = matchedByRecord.get(hit.entryId) ?? [];
     const focus = matched.length ? [...matched].sort((a, b) => weight(b) - weight(a)) : [options.file ?? ""];
-    return { ...hit, snippet: matchSnippet(`${hit.text}\n${hit.files.join(" ")}`, focus) };
+    return { ...hit, focus: focus[0], snippet: matchSnippet(`${hit.text}\n${hit.files.join(" ")}`, focus) };
   });
 };
 

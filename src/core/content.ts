@@ -138,7 +138,12 @@ export const snippetAround = (text: string, term: string, maxChars: number): str
   const rawStart = pos - lineStart <= Math.max(40, Math.floor(maxChars / 2))
     ? lineStart
     : Math.max(lineStart, pos - Math.min(180, Math.floor(Math.max(0, maxChars) / 4)));
-  return clipToBoundary(text, rawStart, maxChars);
+  const clipped = clipToBoundary(text, rawStart, maxChars);
+  if (position < 0 || !needle || clipped.toLocaleLowerCase().includes(needle)) return clipped;
+  // 句界可能落在命中词前；窗口很小时优先保留命中词，而非行首。
+  const left = Math.max(0, Math.min(Math.floor(maxChars / 4), maxChars - term.length));
+  const start = Math.max(lineStart, pos - left);
+  return text.slice(start, start + Math.max(0, maxChars));
 };
 
 const STOP_WORDS = new Set(["this", "that", "with", "from", "the", "and", "之前", "这个", "那个", "然后", "需要"]);
@@ -177,12 +182,13 @@ export const queryTerms = (query: string): string[] => {
 
 /** 单条结果按稀有度排序后的命中词取景；相距较远时同时保留两个位置。 */
 export const matchSnippet = (text: string, terms: string[], budget = 600): string => {
+  if (budget <= 0) return "";
   if (text.length <= budget) return text;
   const first = terms[0] ?? "";
   const focus = snippetAround(text, first, budget);
   const lower = focus.toLocaleLowerCase();
   const second = terms.find((term) => !lower.includes(term));
-  if (!second) return focus;
+  if (!second || budget < 96) return focus;
   const width = Math.floor((budget - 3) / 2);
   return snippetAround(text, first, width) + "\n…\n" + snippetAround(text, second, width);
 };

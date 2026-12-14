@@ -1,3 +1,4 @@
+import { matchSnippet, queryTerms } from "./content.ts";
 import type { MemoryRecord } from "../types.ts";
 
 /**
@@ -148,12 +149,15 @@ export interface MemorySearchResult {
  * 搜索结果：先把每条记录压成有界摘要，再把整段输出收紧到 MEMORY_TOOL_MAX_CHARS。
  * 结果带 truncated/nextOffset（已展示条数）便于继续翻页。
  */
-export const formatMemorySearch = (records: MemoryRecord[], options?: { header?: string }): MemorySearchResult => {
+export const formatMemorySearch = (records: MemoryRecord[], options?: { header?: string; query?: string }): MemorySearchResult => {
+  const terms = queryTerms(options?.query ?? "");
   const header = options?.header ?? `pi-compact memory (${records.length})`;
   const entryFor = (record: MemoryRecord): string => {
     const title = `- [${record.id}] ${record.status} ${record.kind} prio=${record.priority} author=${record.author} v${record.version}${record.supersedes ? ` supersedes=${record.supersedes}` : ""}`;
+    const lower = record.content.toLocaleLowerCase();
+    const matched = terms.filter((term) => lower.includes(term));
     const snippet = record.content.length > MEMORY_SEARCH_ENTRY_CHARS
-      ? `${record.content.slice(0, MEMORY_SEARCH_ENTRY_CHARS)}\n  …[本条已截断，共 ${record.content.length} 字符；用 pi_memory_read 读取 ${record.id}]`
+      ? `${matchSnippet(record.content, matched, MEMORY_SEARCH_ENTRY_CHARS)}\n  …[本条已截断，共 ${record.content.length} 字符；用 pi_memory_read 读取 ${record.id}]`
       : record.content;
     return `${title}\n  ${snippet}`;
   };

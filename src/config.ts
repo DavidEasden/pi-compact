@@ -52,7 +52,7 @@ const positiveInteger = (value: unknown, fallback: number, maximum: number): num
 };
 
 const normalizeAutoRecallMode = (parsed: Record<string, unknown>): AutoRecallMode => {
-  // 合法 autoRecallMode 优先；未配置时 autoRecall === false 映射为 off，否则为 full。
+  // 合法 autoRecallMode 优先；未配置时 autoRecall === false 映射为 off，否则使用默认提示模式。
   if (typeof parsed.autoRecallMode === "string" && AUTO_RECALL_MODES.has(parsed.autoRecallMode as AutoRecallMode)) {
     return parsed.autoRecallMode as AutoRecallMode;
   }

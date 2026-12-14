@@ -74,6 +74,7 @@ test("formatHits 多条 raw 只返回预算内的完整 JSON 并提示剩余 ID"
   const formatted = formatRecallOutput(hits, true, header.length + firstBody.length + note.length);
   assert.equal(formatted.truncated, true);
   assert.match(formatted.text, /omitted entry IDs: b/);
+  assert.deepEqual(formatted.sourceEntryIds, ["a"]);
   const included = includedRawEntries(formatted.text);
   assert.equal(included.length, 1);
   assert.deepEqual(included[0], hits[0].raw);
@@ -91,6 +92,7 @@ test("formatHits 多条 raw 在首条已超出预算时不截断 JSON", () => {
   assert.equal(formatted.truncated, true);
   assert.match(formatted.text, /0 included/);
   assert.match(formatted.text, /omitted entry IDs: big1, big2/);
+  assert.deepEqual(formatted.sourceEntryIds, []);
   assert.equal(includedRawEntries(formatted.text).length, 0);
   assert.equal(formatted.text.includes("yyyy"), false);
 });
@@ -178,7 +180,7 @@ test("小预算按实际输出续读，最后一段不越过分页边界", async
     mkdirSync(join(cwd, ".pi"));
     writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ recallMaxChars: 220 }));
     const entries = Array.from({ length: 10 }, (_, i) => ({
-      type: "message", id: "e" + i, message: { role: "user", content: "缓存 " + i + "长文本".repeat(250) },
+      type: "message", id: "e" + i, message: { role: "user", content: "长文本".repeat(250) + i + "缓存" },
     }));
     let tool: any;
     registerRecall({ registerTool(t: any) { tool = t; }, registerCommand() {} } as any);
@@ -190,7 +192,10 @@ test("小预算按实际输出续读，最后一段不越过分页边界", async
         const reply = await tool.execute("cursor", { query: "缓存", page, cursor }, undefined, undefined, ctx);
         const body = reply.content[0].text;
         assert.ok(body.length <= 220);
-        seen.push(...Array.from(body.matchAll(/\[entry (e\d+)\]/g), (m: any) => m[1]));
+        assert.match(body, /缓存/);
+        const shown = Array.from(body.matchAll(/\[entry (e\d+)\]/g), (m: any) => m[1]);
+        assert.deepEqual(reply.details.sourceEntryIds, shown);
+        seen.push(...shown);
         cursor = reply.details.nextCursor;
         if (cursor != null) assert.ok(cursor === seen.length && cursor < 8);
       } while (cursor != null);
@@ -244,9 +249,11 @@ test("pi_compact_recall 可读写入当前 session 的摘要并按关键词搜�
     };
     const summary = await tool.execute("call-summary", { action: "summary" }, new AbortController().signal, undefined, ctx);
     assert.equal(summary.details.source, "session-summary");
+    assert.deepEqual(summary.details.sourceEntryIds, ["summary-u1", "summary-u2"]);
     assert.match(summary.content[0].text, /summary-u1/);
     const hits = await tool.execute("call-summary-search", { action: "summary_search", query: "token" }, new AbortController().signal, undefined, ctx);
     assert.equal(hits.details.count, 1);
+    assert.deepEqual(hits.details.sourceEntryIds, ["summary-u1"]);
     assert.match(hits.content[0].text, /summary-u1/);
     assert.match(parseCommand("summary_search token").query ?? "", /token/);
     const otherSession = await tool.execute("call-other", { action: "summary" }, new AbortController().signal, undefined, {
@@ -287,6 +294,7 @@ test("注册的召回工具对单条 raw 也执行硬预算并固定当前 branc
     assert.ok(result.content[0].text.length <= 100);
     assert.equal(result.details.count, 1);
     assert.equal(result.details.truncated, true);
+    assert.deepEqual(result.details.sourceEntryIds, []);
     const siblingResult = await tool.execute("call-sibling", { entryIds: ["sibling"], raw: true, scope: "all" }, new AbortController().signal, undefined, {
       cwd,
       sessionManager: { getEntries: () => [entry, sibling], getBranch: () => [entry] },

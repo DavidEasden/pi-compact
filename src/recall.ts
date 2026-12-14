@@ -1,9 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
-import { clip } from "./core/content.ts";
+import { clip, snippetAround } from "./core/content.ts";
 import { indexedBranch, listRecords, rawEntryText, recordsForEntryIds, recordsFromEntries, searchRecords } from "./core/session.ts";
-import { renderSessionSummary, renderSessionSummarySearch, sessionSummaryForBranch } from "./core/summary.ts";
+import { formatSessionSummary, renderSessionSummarySearch, sessionSummaryForBranch } from "./core/summary.ts";
 import type { HistoryRecord, SearchHit, SourceClass } from "./types.ts";
 
 interface RecallInput {
@@ -26,6 +26,8 @@ export interface FormattedHits {
   text: string;
   truncated: boolean;
   nextCursor?: number;
+  /** 仅登记实际展示的来源，不含省略名单、空分段或错误信息。 */
+  sourceEntryIds: string[];
 }
 
 type HitLike = SearchHit | (HistoryRecord & { score: number; snippet: string });
@@ -58,7 +60,8 @@ const rawSliceOf = (input?: { offset?: number; limit?: number }): { offset?: num
 const boundedRawEntry = (hit: HitLike, maxChars: number, slice?: { offset?: number; limit?: number }): FormattedHits => {
   const serialized = serializeRawEntry(hit);
   const full = serialized.body;
-  if (!slice && full.length <= maxChars) return { text: full, truncated: !serialized.ok };
+  const sourceEntryIds = serialized.ok ? [hit.entryId] : [];
+  if (!slice && full.length <= maxChars) return { text: full, truncated: !serialized.ok, sourceEntryIds };
   const offset = Math.max(0, slice?.offset ?? 0);
   const render = (limit: number): string => JSON.stringify({
     entryId: hit.entryId,
@@ -71,7 +74,7 @@ const boundedRawEntry = (hit: HitLike, maxChars: number, slice?: { offset?: numb
   // 硬预算包含 JSON 包装与转义字符，不能直接按正文长度裁剪 JSON。
   if (render(0).length > maxChars) {
     const error = JSON.stringify({ error: "召回预算不足，无法容纳 raw 分段元数据。" });
-    return { text: error.length <= maxChars ? error : maxChars >= 2 ? "{}" : "", truncated: true };
+    return { text: error.length <= maxChars ? error : maxChars >= 2 ? "{}" : "", truncated: true, sourceEntryIds: [] };
   }
   let low = 0;
   let high = Math.min(Math.max(0, full.length - offset), slice?.limit ?? maxChars, maxChars);
@@ -80,7 +83,7 @@ const boundedRawEntry = (hit: HitLike, maxChars: number, slice?: { offset?: numb
     if (render(middle).length <= maxChars) low = middle;
     else high = middle - 1;
   }
-  return { text: render(low), truncated: !serialized.ok || offset > 0 || offset + low < full.length };
+  return { text: render(low), truncated: !serialized.ok || offset > 0 || offset + low < full.length, sourceEntryIds: low ? sourceEntryIds : [] };
 };
 
 const formatRawHits = (hits: HitLike[], maxChars: number, allowOversizeSingle: boolean, slice?: { offset?: number; limit?: number }): FormattedHits => {
@@ -88,32 +91,42 @@ const formatRawHits = (hits: HitLike[], maxChars: number, allowOversizeSingle: b
     // 只有用户界面可显式请求无预算的单条原文；模型输出始终受硬预算约束。
     if (!allowOversizeSingle) return boundedRawEntry(hits[0], maxChars, slice);
     const serialized = serializeRawEntry(hits[0], slice);
-    return { text: serialized.body, truncated: !serialized.ok || (slice != null && JSON.parse(serialized.body).truncated === true) };
+    const segment = slice && serialized.ok ? JSON.parse(serialized.body) : undefined;
+    return {
+      text: serialized.body, truncated: !serialized.ok || segment?.truncated === true,
+      sourceEntryIds: serialized.ok && (!segment || segment.body) ? [serialized.entryId] : [],
+    };
   }
 
   const blocks = hits.map((hit) => {
     const serialized = serializeRawEntry(hit, slice);
-    return { entryId: serialized.entryId, body: `[entry ${serialized.entryId}]\n${serialized.body}`, truncated: !serialized.ok || (slice != null && JSON.parse(serialized.body).truncated === true) };
+    const segment = slice && serialized.ok ? JSON.parse(serialized.body) : undefined;
+    return {
+      entryId: serialized.entryId, body: `[entry ${serialized.entryId}]\n${serialized.body}`,
+      visible: serialized.ok && (!segment || !!segment.body), truncated: !serialized.ok || segment?.truncated === true,
+    };
   });
   const header = `pi-compact recall (${hits.length} result(s))\n\n`;
   const parts: string[] = [];
+  const sourceEntryIds: string[] = [];
   for (let index = 0; index < blocks.length; index++) {
     const afterIds = blocks.slice(index + 1).map((block) => block.entryId);
     const candidate = header + [...parts, blocks[index].body].join("\n\n") + omittedNote(afterIds);
     if (candidate.length <= maxChars) {
       parts.push(blocks[index].body);
+      if (blocks[index].visible) sourceEntryIds.push(blocks[index].entryId);
       continue;
     }
     const omittedIds = blocks.slice(index).map((block) => block.entryId);
     if (parts.length === 0) {
       return {
         text: `pi-compact recall (${hits.length} result(s); 0 included)\n\nNo complete raw entry fit in the ${maxChars}-char budget. Use a single entry ID with offset/rawLimit.\nomitted entry IDs: ${omittedIds.join(", ")}`.slice(0, maxChars),
-        truncated: true,
+        truncated: true, sourceEntryIds,
       };
     }
-    return { text: header + parts.join("\n\n") + omittedNote(omittedIds), truncated: true };
+    return { text: header + parts.join("\n\n") + omittedNote(omittedIds), truncated: true, sourceEntryIds };
   }
-  return { text: header + parts.join("\n\n"), truncated: blocks.some((block) => block.truncated) };
+  return { text: header + parts.join("\n\n"), truncated: blocks.some((block) => block.truncated), sourceEntryIds };
 };
 
 const formatPrettyHits = (hits: HitLike[], maxChars: number, start?: number): FormattedHits => {
@@ -131,27 +144,31 @@ const formatPrettyHits = (hits: HitLike[], maxChars: number, start?: number): Fo
     // 优先分给每个来源一段命中正文，不让开头几条长日志挤掉同页其他结果。
     const short = label.length < share / 2 ? label : `[entry ${hit.entryId}]`;
     const prefix = meta.length < share / 3 ? meta : short + "\n";
-    return prefix + snippet.slice(0, Math.max(0, Math.max(share, 64) - prefix.length));
+    const room = Math.max(0, Math.max(share, 64) - prefix.length);
+    const focus = "focus" in hit ? hit.focus : undefined;
+    return prefix + (focus ? snippetAround(snippet, focus, room) : snippet.slice(0, room));
   });
   const parts: string[] = [];
+  const sourceEntryIds: string[] = [];
   for (let index = 0; index < blocks.length; index++) {
     const candidate = header + [...parts, blocks[index]].join("\n\n");
     const reserve = start != null && index + 1 < hits.length ? `\nnextCursor=${start + index + 1}`.length : 0;
     if (candidate.length + reserve <= maxChars) {
       parts.push(blocks[index]);
+      sourceEntryIds.push(hits[index].entryId);
       continue;
     }
     if (parts.length === 0) {
       const fallback = `pi-compact recall (${hits.length} result(s); 0 included)`;
-      return { text: fallback.slice(0, maxChars), truncated: true };
+      return { text: fallback.slice(0, maxChars), truncated: true, sourceEntryIds };
     }
     if (start != null) {
       const nextCursor = start + parts.length;
-      return { text: header + parts.join("\n\n") + `\nnextCursor=${nextCursor}`, truncated: true, nextCursor };
+      return { text: header + parts.join("\n\n") + `\nnextCursor=${nextCursor}`, truncated: true, nextCursor, sourceEntryIds };
     }
-    return { text: header + parts.join("\n\n"), truncated: true };
+    return { text: header + parts.join("\n\n"), truncated: true, sourceEntryIds };
   }
-  return { text: header + parts.join("\n\n"), truncated: false };
+  return { text: header + parts.join("\n\n"), truncated: false, sourceEntryIds };
 };
 
 export const formatRecallOutput = (
@@ -163,7 +180,7 @@ export const formatRecallOutput = (
 ): FormattedHits => {
   if (hits.length === 0) {
     const text = "pi-compact recall: 未找到匹配的历史记录。";
-    return { text: text.slice(0, maxChars), truncated: text.length > maxChars };
+    return { text: text.slice(0, maxChars), truncated: text.length > maxChars, sourceEntryIds: [] };
   }
   if (raw) return formatRawHits(hits, maxChars, allowOversizeSingleRaw, rawSliceOf(rawSlice));
   return formatPrettyHits(hits, maxChars);
@@ -274,20 +291,19 @@ const outputFor = (input: RecallInput, ctx: any, userCommand = false) => {
       : undefined;
     if (!summary) {
       const text = "pi-compact: 当前 session 没有可用的结构化摘要。";
-      return { hits: [], formatted: { text: text.slice(0, config.recallMaxChars), truncated: false }, source: "session-summary", evidenceCount: 0 };
+      return { formatted: { text: text.slice(0, config.recallMaxChars), truncated: text.length > config.recallMaxChars, sourceEntryIds: [] }, source: "session-summary", evidenceCount: 0 };
     }
     if (input.action === "summary_search") {
       const formatted = renderSessionSummarySearch(summary, input.query ?? "", input.limit ?? 8, config.recallMaxChars);
-      return { hits: [], formatted, source: "session-summary", evidenceCount: formatted.count };
+      return { formatted, source: "session-summary", evidenceCount: formatted.count };
     }
-    const text = renderSessionSummary(summary, Math.min(config.sessionSummary.maxChars, config.recallMaxChars));
-    return { hits: summary.evidence, formatted: { text, truncated: text.length >= Math.min(config.sessionSummary.maxChars, config.recallMaxChars) }, source: "session-summary", evidenceCount: summary.evidence.length };
+    const formatted = formatSessionSummary(summary, Math.min(config.sessionSummary.maxChars, config.recallMaxChars));
+    return { formatted, source: "session-summary", evidenceCount: summary.evidence.length };
   }
   const hits = recallHits(input, ctx, userCommand);
   const sliced = input.offset != null || input.rawLimit != null;
   const cursor = input.cursor ?? ((input.page ?? 1) - 1) * (input.limit ?? 8);
   return {
-    hits,
     formatted: hits.length && !input.raw && !input.entryIds?.length ? formatPrettyHits(hits, config.recallMaxChars, cursor) : formatRecallOutput(
       hits,
       input.raw === true,
@@ -325,10 +341,10 @@ export const registerRecall = (pi: ExtensionAPI): void => {
       return {
         content: [{ type: "text", text: result.formatted.text }],
         details: {
-          source: result.source, count: result.source === "session-summary" ? result.evidenceCount : result.hits.length,
+          source: result.source, count: result.evidenceCount,
           chars: result.formatted.text.length, truncated: result.formatted.truncated,
           ...("nextCursor" in result.formatted ? { nextCursor: result.formatted.nextCursor } : {}),
-          sourceEntryIds: result.hits.filter((row) => result.formatted.text.includes(row.entryId)).map((row) => row.entryId),
+          sourceEntryIds: result.formatted.sourceEntryIds,
         },
       };
     },

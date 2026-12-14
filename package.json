@@ -27,7 +27,8 @@
     "test": "node --import tsx --test --test-concurrency=1 tests/*.test.ts tests/*.integration.mjs",
     "test:integration": "node --test tests/*.integration.mjs",
     "typecheck": "tsc --noEmit",
-    "bench": "node --import tsx scripts/bench.mjs"
+    "bench": "node --import tsx scripts/bench.mjs",
+    "bench:quality": "node --import tsx scripts/quality.mjs"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.7.0",

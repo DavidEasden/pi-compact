@@ -293,7 +293,7 @@ export const registerMemory = (pi: ExtensionAPI): void => {
       if (records.length === 0) {
         return { content: [{ type: "text", text: "pi-compact memory: 未找到匹配记忆。" }], details: { source: "memory-log", count: 0 } };
       }
-      const result = formatMemorySearch(records);
+      const result = formatMemorySearch(records, { query: input.query });
       const nextOffset = offset + result.shown < total ? offset + result.shown : undefined;
       return {
         content: [{ type: "text", text: result.text }],

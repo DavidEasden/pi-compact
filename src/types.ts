@@ -74,6 +74,7 @@ export interface HistoryRecord {
 export interface SearchHit extends HistoryRecord {
   score: number;
   snippet: string;
+  focus?: string;
 }
 
 export interface WindowManifest {

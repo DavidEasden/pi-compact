@@ -41,6 +41,16 @@ test("只提示已压缩的当前分支原始来源，排除编辑、保留区�
   assert.equal(query("普通的新问题"), undefined);
 });
 
+test("仅当同一来源已展示查询词时才跳过，不拼接其他记录的命中", () => {
+  const { query, checkpoint } = setup();
+  const context = "指针\n" + JSON.stringify({ evidence: [
+    { entryId: "log", excerpt: "日志头" }, { entryId: "other", excerpt: "TS2345" },
+  ] });
+  assert.deepEqual(query("TS2345", context)?.details.sourceEntryIds, ["log"]);
+  checkpoint.summary = JSON.stringify({ handoff: { items: [{ entryId: "log", excerpt: "TS2345" }] } });
+  assert.equal(query("TS2345", context), undefined);
+});
+
 test("关闭、极小预算、用户摘录和工具输出限制", () => {
   for (const config of [{ enabled: false }, { autoRecall: false }, { autoRecallMode: "off" as const }, { autoRecallMaxChars: 20 }]) {
     assert.equal(setup(config).query("TS2345"), undefined);
