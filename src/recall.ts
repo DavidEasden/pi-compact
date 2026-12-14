@@ -13,6 +13,7 @@ interface RecallInput {
   kind?: string;
   scope?: "active-lineage" | "all";
   page?: number;
+  cursor?: number;
   limit?: number;
   raw?: boolean;
   action?: "list" | "search" | "read" | "summary" | "summary_search";
@@ -24,6 +25,7 @@ interface RecallInput {
 export interface FormattedHits {
   text: string;
   truncated: boolean;
+  nextCursor?: number;
 }
 
 type HitLike = SearchHit | (HistoryRecord & { score: number; snippet: string });
@@ -114,23 +116,38 @@ const formatRawHits = (hits: HitLike[], maxChars: number, allowOversizeSingle: b
   return { text: header + parts.join("\n\n"), truncated: blocks.some((block) => block.truncated) };
 };
 
-const formatPrettyHits = (hits: HitLike[], maxChars: number): FormattedHits => {
+const formatPrettyHits = (hits: HitLike[], maxChars: number, start?: number): FormattedHits => {
+  const header = `pi-compact recall (${hits.length} result(s))\n\n`;
+  const share = Math.floor((maxChars - header.length + 2) / hits.length) - 2;
   const blocks = hits.map((hit) => {
     const customType = hit.customType ? ` customType=${hit.customType}` : "";
     const sourceClass = hit.sourceClass === "derived" ? " sourceClass=derived" : "";
-    return `[entry ${hit.entryId}] kinds=${hit.kinds.join(",")}${customType}${sourceClass} files=${hit.files.join(", ")}\n${clip(hit.text, 2000)}\nsource snippet: ${clip(hit.snippet, 600)}`;
+    const label = `[entry ${hit.entryId}] kinds=${hit.kinds.join(",")}${customType}${sourceClass}`;
+    const meta = `${label} files=${hit.files.join(", ")}\n`;
+    const body = clip(hit.text, 2000);
+    const snippet = clip(hit.snippet, 600);
+    const full = meta + body + (body.includes(snippet.trim()) && share >= 128 ? "" : "\nsource snippet: " + snippet);
+    if (full.length <= share || share < 128 && start == null) return full;
+    // 优先分给每个来源一段命中正文，不让开头几条长日志挤掉同页其他结果。
+    const short = label.length < share / 2 ? label : `[entry ${hit.entryId}]`;
+    const prefix = meta.length < share / 3 ? meta : short + "\n";
+    return prefix + snippet.slice(0, Math.max(0, Math.max(share, 64) - prefix.length));
   });
-  const header = `pi-compact recall (${hits.length} result(s))\n\n`;
   const parts: string[] = [];
   for (let index = 0; index < blocks.length; index++) {
     const candidate = header + [...parts, blocks[index]].join("\n\n");
-    if (candidate.length <= maxChars) {
+    const reserve = start != null && index + 1 < hits.length ? `\nnextCursor=${start + index + 1}`.length : 0;
+    if (candidate.length + reserve <= maxChars) {
       parts.push(blocks[index]);
       continue;
     }
     if (parts.length === 0) {
       const fallback = `pi-compact recall (${hits.length} result(s); 0 included)`;
       return { text: fallback.slice(0, maxChars), truncated: true };
+    }
+    if (start != null) {
+      const nextCursor = start + parts.length;
+      return { text: header + parts.join("\n\n") + `\nnextCursor=${nextCursor}`, truncated: true, nextCursor };
     }
     return { text: header + parts.join("\n\n"), truncated: true };
   }
@@ -168,10 +185,14 @@ const recallHits = (input: RecallInput, ctx: any, userCommand: boolean): HitLike
   if (input.sourceClass === "primary" || input.sourceClass === "derived") {
     records = records.filter((record) => record.sourceClass === input.sourceClass);
   }
+  const limit = input.limit ?? 8;
+  // 续读仅消费原页余下的结果；结束后仍可按下一页翻页。
+  const remaining = limit - ((input.cursor ?? 0) % limit);
   if (input.action === "list" && !input.entryIds?.length) {
     const listed = listRecords(records, {
       page: input.page,
-      maxResults: input.limit ?? 8,
+      cursor: input.cursor,
+      maxResults: remaining,
       kind: input.kind,
       sourceClass: input.sourceClass,
     });
@@ -186,7 +207,8 @@ const recallHits = (input: RecallInput, ctx: any, userCommand: boolean): HitLike
     file: input.file,
     kind: input.kind,
     page: input.page,
-    maxResults: input.limit ?? 8,
+    cursor: input.cursor,
+    maxResults: remaining,
     sourceClass: input.sourceClass,
   });
 };
@@ -212,6 +234,7 @@ export const parseCommand = (args: string): RecallInput => {
     else if (key === "kind") result.kind = value;
     else if (key === "scope" && (value === "all" || value === "active-lineage")) result.scope = value;
     else if (key === "ids") result.entryIds = value.split(",");
+    else if (key === "cursor" && Number.isSafeInteger(Number(value))) result.cursor = Math.max(0, Number(value));
     else if (key === "page") result.page = Math.max(1, Number(value) || 1);
     else if (key === "limit") result.limit = Math.min(30, Math.max(1, Number(value) || 8));
     else if (key === "raw" && value === "true") result.raw = true;
@@ -257,9 +280,10 @@ const outputFor = (input: RecallInput, ctx: any, userCommand = false) => {
   }
   const hits = recallHits(input, ctx, userCommand);
   const sliced = input.offset != null || input.rawLimit != null;
+  const cursor = input.cursor ?? ((input.page ?? 1) - 1) * (input.limit ?? 8);
   return {
     hits,
-    formatted: formatRecallOutput(
+    formatted: hits.length && !input.raw && !input.entryIds?.length ? formatPrettyHits(hits, config.recallMaxChars, cursor) : formatRecallOutput(
       hits,
       input.raw === true,
       config.recallMaxChars,
@@ -275,7 +299,7 @@ export const registerRecall = (pi: ExtensionAPI): void => {
   pi.registerTool({
     name: "pi_compact_recall",
     label: "Recall Pi session history",
-    description: "查询当前 session 的结构化摘要或当前分支原始 entries 中的消息、工具调用、结果和命令。支持 summary、summary_search、list、search、read；摘要和历史结果都属于可回查数据，不是已验证结论。raw 输出受字符预算限制，可用 offset 与 rawLimit 分段读取。",
+    description: "查询当前 session 的结构化摘要或当前分支原始 entries 中的消息、工具调用、结果和命令。支持 summary、summary_search、list、search、read；摘要和历史结果都属于可回查数据，不是已验证结论。结果有 nextCursor 时用 cursor 续读；raw 输出受字符预算限制，可用 offset 与 rawLimit 分段读取。",
     parameters: Type.Object({
       query: Type.Optional(Type.String()),
       entryIds: Type.Optional(Type.Array(Type.String())),
@@ -283,6 +307,7 @@ export const registerRecall = (pi: ExtensionAPI): void => {
       kind: Type.Optional(Type.String()),
       scope: Type.Optional(Type.Literal("active-lineage")),
       page: Type.Optional(Type.Integer({ minimum: 1 })),
+      cursor: Type.Optional(Type.Integer({ minimum: 0 })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })),
       raw: Type.Optional(Type.Boolean()),
       action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("search"), Type.Literal("read"), Type.Literal("summary"), Type.Literal("summary_search")])),
@@ -294,7 +319,7 @@ export const registerRecall = (pi: ExtensionAPI): void => {
       const result = outputFor(input, ctx);
       return {
         content: [{ type: "text", text: result.formatted.text }],
-        details: { source: result.source ?? "session-entries", count: result.source === "session-summary" ? result.evidenceCount : result.hits.length, chars: result.formatted.text.length, truncated: result.formatted.truncated },
+        details: { source: result.source ?? "session-entries", count: result.source === "session-summary" ? result.evidenceCount : result.hits.length, chars: result.formatted.text.length, truncated: result.formatted.truncated, ...("nextCursor" in result.formatted ? { nextCursor: result.formatted.nextCursor } : {}) },
       };
     },
   } as any);

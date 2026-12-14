@@ -233,13 +233,18 @@ export const renderSessionSummary = (event: SessionSummaryEvent, maxChars: numbe
   return encodeHistoryData({ ...base, evidence: selected, omittedEvidenceCount: ranked.length - selected.length });
 };
 
-export const searchSessionSummary = (event: SessionSummaryEvent, query: string, limit = 8): SessionEvidence[] => {
+export const searchSessionSummary = (event: Pick<SessionSummaryEvent, "evidence">, query: string, limit = 8): SessionEvidence[] => {
   const terms = queryTerms(query);
   if (terms.length === 0) return [];
+  const phrase = query.trim().toLocaleLowerCase();
   return event.evidence
-    .map((item, index) => ({ item, index, matches: terms.filter((term) => `${item.excerpt}\n${item.command ?? ""}\n${item.files.join(" ")}`.toLocaleLowerCase().includes(term)) }))
-    .filter((result) => result.matches.length > 0)
-    .sort((a, b) => b.matches.length - a.matches.length || b.index - a.index)
+    .map((item, index) => {
+      const text = `${item.excerpt}\n${item.command ?? ""}\n${item.files.join(" ")}`.toLocaleLowerCase();
+      const score = terms.reduce((n, term) => n + (text.includes(term) ? term === phrase ? 5 : 1 : 0), 0);
+      return { item, index, score };
+    })
+    .filter((result) => result.score > 0)
+    .sort((a, b) => b.score - a.score || b.index - a.index)
     .slice(0, Math.max(1, limit))
     .map((result) => result.item);
 };

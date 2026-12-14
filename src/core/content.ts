@@ -141,11 +141,48 @@ export const snippetAround = (text: string, term: string, maxChars: number): str
   return clipToBoundary(text, rawStart, maxChars);
 };
 
+const STOP_WORDS = new Set(["this", "that", "with", "from", "the", "and", "之前", "这个", "那个", "然后", "需要"]);
+const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("zh", { granularity: "word" }) : undefined;
+
+/** 保留完整技术词与中文连续串；补充拆词和相邻汉字，避免 ICU 版本差异吞掉短词。 */
 export const tokenize = (text: string): string[] => {
-  const normalized = text.toLocaleLowerCase();
-  const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("zh", { granularity: "word" }) : undefined;
-  const chunks = segmenter ? [...segmenter.segment(normalized)].map((item) => item.segment) : normalized.split(/\s+/);
-  return [...new Set(chunks.flatMap((chunk) => chunk.split(/[^\p{L}\p{N}_.\-/]+/u).filter((token) => token.length >= 2)))];
+  const source = text.trim().slice(0, 2048);
+  const words = new Set<string>();
+  const add = (word: string) => {
+    if (word.length >= 2 || /^\p{Script=Han}$/u.test(source)) words.add(word.toLocaleLowerCase());
+  };
+  for (const match of source.matchAll(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}_./\\-])+(?:\+\+|#)?/gu)) {
+    const word = match[0];
+    if (!/[\p{L}\p{N}]/u.test(word)) continue;
+    if (/^\p{Script=Han}/u.test(word)) {
+      add(word);
+      const chars = Array.from(word);
+      if (segmenter) for (const { segment } of segmenter.segment(word)) if (segment.length > 1) add(segment);
+      for (let i = 1; i < chars.length; i++) add(chars[i - 1] + chars[i]);
+    } else {
+      add(word);
+      for (const part of word.split(/[_.\/\\-]+|(?<=[a-z0-9])(?=[A-Z])/)) add(part);
+    }
+  }
+  return [...words];
 };
 
-export const queryTerms = (query: string): string[] => tokenize(query).filter((term) => !new Set(["this", "that", "with", "from", "之前", "这个", "那个", "然后", "需要"]).has(term));
+export const queryTerms = (query: string): string[] => {
+  const terms = tokenize(query).filter((term) => !STOP_WORDS.has(term));
+  if (!terms.length) return [];
+  const phrase = query.trim().toLocaleLowerCase();
+  if (phrase.length <= 256 && !terms.includes(phrase)) terms.unshift(phrase);
+  return terms.slice(0, 64);
+};
+
+/** 单条结果按稀有度排序后的命中词取景；相距较远时同时保留两个位置。 */
+export const matchSnippet = (text: string, terms: string[], budget = 600): string => {
+  if (text.length <= budget) return text;
+  const first = terms[0] ?? "";
+  const focus = snippetAround(text, first, budget);
+  const lower = focus.toLocaleLowerCase();
+  const second = terms.find((term) => !lower.includes(term));
+  if (!second) return focus;
+  const width = Math.floor((budget - 3) / 2);
+  return snippetAround(text, first, width) + "\n…\n" + snippetAround(text, second, width);
+};

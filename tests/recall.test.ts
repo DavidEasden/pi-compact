@@ -172,6 +172,33 @@ test("list 动作按最近记录做有界列出", async () => {
   }
 });
 
+test("小预算按实际输出续读，最后一段不越过分页边界", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-compact-cursor-"));
+  try {
+    mkdirSync(join(cwd, ".pi"));
+    writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ recallMaxChars: 220 }));
+    const entries = Array.from({ length: 10 }, (_, i) => ({
+      type: "message", id: "e" + i, message: { role: "user", content: "缓存 " + i + "长文本".repeat(250) },
+    }));
+    let tool: any;
+    registerRecall({ registerTool(t: any) { tool = t; }, registerCommand() {} } as any);
+    const ctx = { cwd, sessionManager: { getBranch: () => entries, getEntries: () => entries } };
+    const seen: string[] = [];
+    for (const page of [1, 2]) {
+      let cursor: number | undefined;
+      do {
+        const reply = await tool.execute("cursor", { query: "缓存", page, cursor }, undefined, undefined, ctx);
+        const body = reply.content[0].text;
+        assert.ok(body.length <= 220);
+        seen.push(...Array.from(body.matchAll(/\[entry (e\d+)\]/g), (m: any) => m[1]));
+        cursor = reply.details.nextCursor;
+        if (cursor != null) assert.ok(cursor === seen.length && cursor < 8);
+      } while (cursor != null);
+    }
+    assert.deepEqual(seen, entries.map((item) => item.id).reverse());
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
 test("长 raw 支持 offset/limit 分段读取", () => {
   const raw: SessionEntryLike = {
     type: "message",
