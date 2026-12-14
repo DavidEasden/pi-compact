@@ -6,6 +6,7 @@ import { deriveFacts, derivedFactKey } from "./core/derive.ts";
 import { buildHandoff, supplementalEvidence } from "./core/handoff.ts";
 import { buildDetails, checkpointHandoff, renderLedger } from "./core/ledger.ts";
 import { hashRecords, recordsFromProjectedEntries } from "./core/session.ts";
+import { recallHint } from "./core/recall-hint.ts";
 import { runtimeStats, trackUsage, trackWindow } from "./core/runtime-stats.ts";
 import { appendMemoryEvents, contentHash, loadMemories, memoryLogPath, memoryReader, readWindowEvents, withMemoryLogLock, withWindowLogLock } from "./core/store.ts";
 import type { MemoryEventInput } from "./core/store.ts";
@@ -466,6 +467,22 @@ export const registerHooks = (pi: ExtensionAPI): void => {
     const summaryHash = summary?.hash ?? "";
     const cacheKey = `${ctx.cwd}\u0000${sessionId ?? ""}|${compactionEntryId}|${pointerFp}|${summaryHash}|${memFp}|${config.memory.hintMaxChars}|${config.sessionSummary.maxChars}`;
 
+    // 用户相关提示只追加在本轮，不参与稳定系统提示的缓存键。命中渲染缓存时也要执行门控。
+    const appendHint = (context: string) => {
+      if (!sessionId || !lastPiCompactEntry || lastCompaction !== lastPiCompactEntry
+        || event.messageType !== "user" || typeof event.prompt !== "string") return;
+      try {
+        const message = recallHint({
+          manager: ctx.sessionManager, branch, checkpoint: lastPiCompactEntry, config, prompt: event.prompt, context,
+        });
+        if (!message) return;
+        runtimeStats.recall.injected++;
+        runtimeStats.recall.tokens += message.details.estimatedTokens;
+        return { message };
+      } catch {
+        if (config.debug) console.log("[pi-compact] 自动提示不可用，已跳过");
+      }
+    };
     const cached = injectionCache.get(cacheKey);
     if (cached !== undefined) {
       runtimeStats.injection.hits += 1;
@@ -474,7 +491,7 @@ export const registerHooks = (pi: ExtensionAPI): void => {
         console.log(`[pi-compact] before_agent_start: cache hit key=${cacheKey.slice(0, 64)}`);
       }
       rememberInjection(cacheKey, cached);
-      setPromptSections(event, cached);
+      if (setPromptSections(event, cached)) return appendHint(cached.context);
       return;
     }
 
@@ -500,7 +517,8 @@ export const registerHooks = (pi: ExtensionAPI): void => {
     const entry = { authority: memoryHint, context, chars, tokens };
     rememberInjection(cacheKey, entry);
     if (config.debug) console.log(`[pi-compact] before_agent_start: cache miss chars=${chars}`);
-    if (!setPromptSections(event, entry) && config.debug) {
+    if (setPromptSections(event, entry)) return appendHint(entry.context);
+    if (config.debug) {
       console.log("[pi-compact] before_agent_start: systemPromptOptions.sections 不可用，已跳过本次注入");
     }
   });

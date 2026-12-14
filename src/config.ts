@@ -8,9 +8,9 @@ export const DEFAULT_CONFIG: PiCompactConfig = {
   overrideDefaultCompaction: true,
   summaryMaxChars: 12000,
   autoRecall: true,
-  autoRecallMode: "full",
-  autoRecallMaxChars: 5000,
-  recallMaxResults: 8,
+  autoRecallMode: "hint",
+  autoRecallMaxChars: 2400,
+  recallMaxResults: 3,
   recallMaxChars: 16000,
   debug: false,
   memory: {

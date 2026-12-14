@@ -88,7 +88,7 @@ test("配置初始化会递归创建项目级 .pi 配置", () => {
     writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ autoRecallMode: "nope", autoRecall: false }));
     assert.equal(loadConfig(cwd).autoRecallMode, "off");
     writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ autoRecallMode: "after-compact" }));
-    assert.equal(loadConfig(cwd).autoRecallMode, "full");
+    assert.equal(loadConfig(cwd).autoRecallMode, "hint");
     scaffoldConfig(cwd);
   } finally {
     rmSync(cwd, { recursive: true, force: true });

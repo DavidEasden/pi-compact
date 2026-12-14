@@ -206,6 +206,8 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   page?: number;
   cursor?: number;
   sourceClass?: SourceClass | "all";
+  /** 自动提示的投影过滤必须先于排名、去重及分页。 */
+  accept?: (record: HistoryRecord) => boolean;
   /** 已规范化的检索词；提供时跳过 queryTerms，供自动召回高置信门控使用。手动检索不要传此字段。 */
   terms?: string[];
 } = {}): SearchHit[] => {
@@ -215,6 +217,7 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   if (terms.length === 0 && !options.file) return [];
   const index = postings(records, terms);
   const candidates = records.filter((record) => {
+    if (options.accept && !options.accept(record)) return false;
     if (!options.sourceClass && isEcho(record)) return false;
     if (options.sourceClass && options.sourceClass !== "all" && record.sourceClass !== options.sourceClass) return false;
     return true;

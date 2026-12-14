@@ -331,6 +331,40 @@ test("Pi SDK：before_provider_request 观察 provider payload，稳定前缀可
   } finally { h.close(); }
 });
 
+test("Pi SDK：自动提示追加在本轮，重复提问不改前缀也不重复注入，换窗可再提示", async () => {
+  const payloads = [];
+  const h = await createHarness({ persistent: true, config: { sessionSummary: { maxEvidence: 2 } } });
+  try {
+    h.sm.appendMessage(user("起始任务"));
+    const source = h.sm.appendMessage(assistant("TS2345 需要回查的历史来源"));
+    h.sm.appendMessage(user("只检查现有设计"));
+    h.sm.appendMessage(assistant("收到"));
+    h.sm.appendMessage(user("保留尾部"));
+    h.sync();
+    await h.session.compact();
+    const respond = (context) => {
+      payloads.push(structuredClone(context.messages));
+      return assistant("收到。");
+    };
+    h.queue(respond, respond, respond, respond);
+    await h.session.prompt("继续");
+    await h.session.prompt("上次 TS2345");
+    await h.session.prompt("上次 TS2345");
+    const hints = () => h.sm.getBranch().filter((e) => e.customType === "pi-compact-auto-recall");
+    assert.equal(hints().length, 1);
+    assert.deepEqual(hints()[0].details.sourceEntryIds, [source]);
+    assert.deepEqual(payloads[1].slice(0, payloads[0].length), payloads[0]);
+    assert.deepEqual(payloads[2].slice(0, payloads[1].length), payloads[1]);
+    assert.ok(JSON.stringify(payloads[1].at(-1)).includes("pi-compact-auto-recall"));
+    assert.doesNotMatch(JSON.stringify(payloads[1]), /需要回查的历史来源/);
+    await h.session.compact();
+    await h.session.prompt("之前的 TS2345");
+    assert.equal(hints().length, 2);
+    assert.ok(hints()[1].details.sourceEntryIds.includes(source));
+    assert.deepEqual(h.errors, []);
+  } finally { h.close(); }
+});
+
 test("Pi SDK：workspace 记忆跨同 cwd session 共享，但不同 cwd 隔离", async () => {
   const workspaceA = await createHarness();
   let sessionB;

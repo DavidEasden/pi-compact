@@ -324,7 +324,12 @@ export const registerRecall = (pi: ExtensionAPI): void => {
       const result = outputFor(input, ctx);
       return {
         content: [{ type: "text", text: result.formatted.text }],
-        details: { source: result.source ?? "session-entries", count: result.source === "session-summary" ? result.evidenceCount : result.hits.length, chars: result.formatted.text.length, truncated: result.formatted.truncated, ...("nextCursor" in result.formatted ? { nextCursor: result.formatted.nextCursor } : {}) },
+        details: {
+          source: result.source, count: result.source === "session-summary" ? result.evidenceCount : result.hits.length,
+          chars: result.formatted.text.length, truncated: result.formatted.truncated,
+          ...("nextCursor" in result.formatted ? { nextCursor: result.formatted.nextCursor } : {}),
+          sourceEntryIds: result.hits.filter((row) => result.formatted.text.includes(row.entryId)).map((row) => row.entryId),
+        },
       };
     },
   } as any);

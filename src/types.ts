@@ -1,7 +1,7 @@
 export type CompactReason = "manual" | "threshold" | "overflow";
 export type RecallScope = "active-lineage" | "all";
 export type RecordKind = "user" | "assistant" | "tool_call" | "tool_result" | "bash" | "custom";
-/** full=当前完整片段；hint=短提示；off=关闭。合法 autoRecallMode 优先于 autoRecall 布尔值。 */
+/** hint=来源提示；full=允许短用户摘录；off 或 autoRecall=false 均关闭。 */
 export type AutoRecallMode = "full" | "hint" | "off";
 export type SourceClass = "primary" | "derived";
 export type MemoryKind = "fact" | "preference" | "constraint" | "decision" | "working" | "derived";
