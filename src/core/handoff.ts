@@ -63,7 +63,7 @@ const CONTINUE_ONLY = /^(?:请?继续(?:任务)?|接着做|好(?:的)?|continue|
 const CHECK_COMMAND = /(?:^|[\s/:_-])(?:test(?:s)?|build|check|typecheck|lint|pytest|vitest|jest|tsc)(?=$|[\s/:.-])/i;
 const DIAGNOSTIC = /\b(?:FAIL(?:ED)?\s+(?!0\b)|not ok\s+\d|error [A-Z]+\d+|(?:AssertionError|TypeError|SyntaxError|Error):)|(?:测试|构建|编译)失败/i;
 const CHECK_OUTPUT = /\b\d+ (?:passed|failed|failing|passing)\b|^(?:#|ℹ) (?:tests|pass|fail) \d+/im;
-const HISTORY_TOOL = /^pi_(?:compact_(?:recall|new_context)|memory_(?:search|read|propose|update))$/;
+export const HISTORY_TOOL = /^pi_(?:compact_(?:recall|new_context)|memory_(?:search|read|propose|update))$/;
 
 /** 长记录为诊断/更正所在行和末尾留出空间，所有片段均可在投影原文中定位。 */
 const excerptOf = (text: string, limit: number, focus?: RegExp): string => {
@@ -80,13 +80,48 @@ const excerptOf = (text: string, limit: number, focus?: RegExp): string => {
   return text.slice(0, head) + marker + text.slice(-(limit - head - marker.length));
 };
 
+/** 为长用户输入中的多个更正、限制和决定留出独立片段，不拼造原文中没有的句子。 */
+const userFragments = (text: string, limit: number): string | undefined => {
+  if (text.length <= limit || limit < 90) return undefined;
+  const pattern = new RegExp(CONSTRAINT.source + "|" + DECISION.source, "gi");
+  const anchors: number[] = [];
+  for (const match of text.matchAll(pattern)) {
+    if (!anchors.length || match.index - anchors.at(-1)! >= 32) anchors.push(match.index);
+    // 有界保留最早的要求与最近的更正。
+    if (anchors.length > 8) anchors.splice(1, 1);
+  }
+  if (!anchors.length) return undefined;
+  const head = Math.floor(limit / 6);
+  const tail = Math.floor(limit / 5);
+  const middle = anchors.filter((i) => i >= head - 16 && i < text.length - tail)
+    .slice(-Math.max(1, Math.floor(limit / 60)));
+  if (!middle.length) return undefined;
+  const width = Math.floor((limit - head - tail - 3 * (middle.length + 1)) / middle.length);
+  const ranges = [[0, head], ...middle.map((i) => {
+    const start = Math.max(0, i - Math.floor(width / 5));
+    return [start, start + width];
+  }), [text.length - tail, text.length]];
+  const merged: number[][] = [];
+  for (const [start, end] of ranges) {
+    const last = merged.at(-1);
+    if (last && last[1] >= start) last[1] = Math.max(last[1], end);
+    else merged.push([start, end]);
+  }
+  return merged.map(([a, b]) => text.slice(a, b)).join("\n…\n");
+};
+
 export const evidenceExcerpt = (text: string, limit: number, kind: SessionEvidenceKind, verification?: boolean): string => {
+  if (kind === "user") {
+    const fragments = userFragments(text, limit);
+    if (fragments) return fragments;
+  }
   const focus = kind === "user" ? (CONSTRAINT.test(text) ? CONSTRAINT : DECISION) : verification ? DIAGNOSTIC : undefined;
   return excerptOf(text, limit, focus);
 };
 
 const extractEvidence = (records: HistoryRecord[], excerptChars: number): SessionEvidence[] => {
   const evidence: SessionEvidence[] = [];
+  const pairedReads = new Set<string>();
   const calls = new Map<string, { entryId: string; name: string; command?: string; path?: string }>();
   for (const record of records) {
     if (record.sourceClass !== "primary") continue;
@@ -115,6 +150,10 @@ const extractEvidence = (records: HistoryRecord[], excerptChars: number): Sessio
     const tool = message?.toolName ?? matched?.name;
     const call = matched?.name === tool ? matched : undefined;
     if (kind === "result" && tool && HISTORY_TOOL.test(tool)) continue;
+    // 成功读取只占一个位置，来源 ID 仍可回查调用；混合工具批次不可整体删除。
+    if (tool === "read" && call && !message?.isError) {
+      pairedReads.add(call.entryId);
+    }
     const command = kind === "command" ? message?.command : tool === "bash" ? call?.command : undefined;
     const operational = kind === "command" || kind === "result";
     const exitCode = operational ? message?.exitCode : undefined;
@@ -137,11 +176,11 @@ const extractEvidence = (records: HistoryRecord[], excerptChars: number): Sessio
       ...(verification ? { isCheck: true } : {}),
     });
   }
-  return evidence;
+  return evidence.filter((item) => !pairedReads.has(item.entryId) || !/^read(?:, read)*$/.test(item.excerpt));
 };
 
 /** 输入为分支时间顺序。先分配不同用途的位置，再用近期证据填余量。 */
-export const rankedEvidence = (items: SessionEvidence[]): { item: SessionEvidence; slot: Slot }[] => {
+export const rankedEvidence = (items: SessionEvidence[], legacy = false): { item: SessionEvidence; slot: Slot }[] => {
   const ranked = new Map<string, { item: SessionEvidence; slot: Slot }>();
   const add = (item: SessionEvidence | undefined, slot: Slot) => {
     if (item && !ranked.has(item.entryId)) ranked.set(item.entryId, { item, slot });
@@ -163,16 +202,68 @@ export const rankedEvidence = (items: SessionEvidence[]): { item: SessionEvidenc
   add(constraints[1], "constraint");
   add(recent.find((item) => item.kind === "command" || item.kind === "result"), "observation");
   add(recent.find((item) => item.files.length), "file");
+  if (!legacy) {
+    // 先保护核心槽，再按类别轮转；缺失类别自动把空间让给其他证据。
+    const explicit = users.filter((item) => CONSTRAINT.test(item.excerpt) || DECISION.test(item.excerpt));
+    const tasks = users.filter((item) => !CONTINUE_ONLY.test(item.excerpt));
+    const operations = recent.filter((item) => item.isCheck || item.isError || item.exitCode !== undefined);
+    const files = recent.filter((item) => item.files.length && item.excerpt !== "[read]" && item.excerpt !== "read");
+    for (let i = 0; i < recent.length; i++) {
+      for (const item of explicit.slice(i * 2, i * 2 + 2)) add(item, CONSTRAINT.test(item.excerpt) ? "constraint" : "decision");
+      add(tasks[i], "recent");
+      add(operations[i], "recent");
+      add(files[i], "recent");
+    }
+  }
   for (const item of recent) add(item, "recent");
   return [...ranked.values()];
 };
 
 /** 排名用于取舍，落盘与合并仍按分支原顺序，不能用窗口内会归零的 ordinal 跨窗口排序。 */
-export const selectEvidence = (items: SessionEvidence[], limit: number): SessionEvidence[] => {
-  const unique = [...new Map(items.map((item) => [item.entryId, item])).values()];
+export const selectEvidence = (items: SessionEvidence[], limit: number, legacy = false): SessionEvidence[] => {
+  const byId = [...new Map(items.map((item) => [item.entryId, item])).values()];
+  const paths = new Set<string>();
+  const unique = legacy ? byId : byId.reverse().filter((item) => {
+    if (item.excerpt !== "[read]" && !(item.kind === "assistant" && /^read(?:, read)*$/.test(item.excerpt))) return true;
+    if (item.kind === "user" || item.isError) return true;
+    const path = item.files.join("\n");
+    if (paths.has(path) || paths.size >= Math.max(1, Math.floor(limit / 8))) return false;
+    paths.add(path);
+    return true;
+  }).reverse();
   if (unique.length <= limit) return unique;
-  const selected = new Set(rankedEvidence(unique).slice(0, limit).map(({ item }) => item));
+  const selected = new Set(rankedEvidence(unique, legacy).slice(0, limit).map(({ item }) => item));
   return unique.filter((item) => selected.has(item));
+};
+
+/** 按原摘录中的实际覆盖区间去重。旧格式、零宽及文件槽同样可补齐。 */
+const uncovered = (source: string, shown: string): string => {
+  if (!shown) return source;
+  if (source === shown) return "";
+  const rest: string[] = [];
+  let end = 0;
+  for (const piece of shown.split("\n…\n").filter(Boolean)) {
+    const start = source.indexOf(piece, end);
+    if (start < 0) return source;
+    if (start > end) rest.push(source.slice(end, start));
+    end = start + piece.length;
+  }
+  if (end < source.length) rest.push(source.slice(end));
+  return rest.join("\n…\n");
+};
+
+export const supplementalEvidence = (evidence: SessionEvidence[], handoff?: HandoffManifest): SessionEvidence[] => {
+  if (!handoff) return evidence;
+  const shown = new Map(handoff.items.map((item) => [item.entryId, item]));
+  return evidence.flatMap((item) => {
+    const previous = shown.get(item.entryId);
+    if (!previous) return [item];
+    const excerpt = uncovered(item.excerpt, previous.excerpt);
+    const files = item.files.filter((file) => !previous.files?.includes(file));
+    const command = uncovered(item.command ?? "", previous.command ?? "");
+    if (!excerpt && !files.length && !command) return [];
+    return [{ ...item, excerpt, files, command: command || undefined }];
+  });
 };
 
 export const buildHandoff = (records: HistoryRecord[], previous: SessionEvidence[], maxEvidence: number, excerptChars = 360) => {

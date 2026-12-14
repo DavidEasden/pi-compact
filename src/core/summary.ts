@@ -32,8 +32,8 @@ export const sessionSummaryLogPath = (cwd: string, sessionId: string): string =>
 
 interface StoredSessionSummaryEvent {
   seq: number;
-  /** v1 保存快照，v2 按首尾合并增量，v3 按交接优先级合并并保存已提交的包。 */
-  version?: 2 | 3;
+  /** v1 保存快照，v2 按首尾合并增量，v3 按原交接优先级合并，v4 分类保留并合并重复读取。 */
+  version?: 2 | 3 | 4;
   handoff?: HandoffManifest;
   createdAt: string;
   sessionIdHash: string;
@@ -49,11 +49,11 @@ interface StoredSessionSummaryEvent {
 }
 
 const hashable = (event: StoredSessionSummaryEvent): unknown => {
-  if (event.version === 2 || event.version === 3) {
+  if (event.version !== undefined) {
     return {
       seq: event.seq,
       version: event.version,
-      ...(event.version === 3 ? { handoff: event.handoff ?? null } : {}),
+      ...(event.version >= 3 ? { handoff: event.handoff ?? null } : {}),
       createdAt: event.createdAt,
       sessionIdHash: event.sessionIdHash,
       compactionEntryId: event.compactionEntryId,
@@ -82,7 +82,7 @@ const hashable = (event: StoredSessionSummaryEvent): unknown => {
 const isStoredEvent = (value: unknown): value is StoredSessionSummaryEvent => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const event = value as Record<string, unknown>;
-  if (event.version !== undefined && event.version !== 2 && event.version !== 3) return false;
+  if (event.version !== undefined && event.version !== 2 && event.version !== 3 && event.version !== 4) return false;
   if (!Number.isSafeInteger(event.seq)
     || typeof event.createdAt !== "string"
     || typeof event.sessionIdHash !== "string"
@@ -92,8 +92,8 @@ const isStoredEvent = (value: unknown): value is StoredSessionSummaryEvent => {
     || !Array.isArray(event.sourceEntryIds) || !event.sourceEntryIds.every((id) => typeof id === "string")
     || typeof event.previousHash !== "string"
     || typeof event.hash !== "string") return false;
-  if (event.version === 2 || event.version === 3) {
-    if (event.version === 3 && event.handoff !== undefined && !isHandoffManifest(event.handoff)) return false;
+  if (event.version !== undefined) {
+    if (event.version !== 2 && event.handoff !== undefined && !isHandoffManifest(event.handoff)) return false;
     return Number.isSafeInteger(event.maxEvidence) && (event.maxEvidence as number) >= 1
       && Array.isArray(event.evidenceAdded) && event.evidenceAdded.every(validEvidence);
   }
@@ -120,7 +120,7 @@ const toEvent = (row: StoredSessionSummaryEvent, evidence: SessionEvidence[]): S
   sourceHash: row.sourceHash,
   sourceEntryIds: row.sourceEntryIds,
   evidence,
-  ...(row.version === 3 && row.handoff ? { handoff: row.handoff } : {}),
+  ...((row.version === 3 || row.version === 4) && row.handoff ? { handoff: row.handoff } : {}),
   previousHash: row.previousHash,
   hash: row.hash,
 });
@@ -134,11 +134,11 @@ export const readSessionSummaryEvents = (cwd: string, sessionId: string): Sessio
     if (!isStoredEvent(row) || row.seq !== accepted.length + 1 || row.previousHash !== previousHash || row.hash !== stableHash(hashable(row))) break;
     if (row.sessionIdHash !== sessionKey(sessionId)) break;
     let evidence: SessionEvidence[];
-    if (row.version === 2 || row.version === 3) {
-      const select = row.version === 2 ? selectLegacyEvidence : selectEvidence;
+    if (row.version !== undefined) {
       const maxEvidence = Math.max(1, row.maxEvidence ?? 1);
       const parent = row.parentCompactionEntryId ? byCompaction.get(row.parentCompactionEntryId) : undefined;
-      evidence = select([...(parent?.evidence ?? []), ...(row.evidenceAdded ?? [])], maxEvidence);
+      const merged = [...(parent?.evidence ?? []), ...(row.evidenceAdded ?? [])];
+      evidence = row.version === 2 ? selectLegacyEvidence(merged, maxEvidence) : selectEvidence(merged, maxEvidence, row.version === 3);
     } else {
       evidence = row.evidence ?? [];
     }
@@ -178,7 +178,7 @@ export const appendSessionSummary = (input: {
     const { added, evidence } = buildHandoff(input.records, parent?.evidence ?? [], maxEvidence, input.excerptChars);
     const stored: StoredSessionSummaryEvent = {
       seq: events.length + 1,
-      version: 3,
+      version: 4,
       ...(input.handoff ? { handoff: input.handoff } : {}),
       createdAt: input.createdAt ?? new Date().toISOString(),
       sessionIdHash: sessionKey(input.sessionId),

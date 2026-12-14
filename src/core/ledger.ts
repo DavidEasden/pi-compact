@@ -20,12 +20,13 @@ export const checkpointHandoff = (summary: unknown): HandoffManifest | undefined
 };
 
 const renderHandoff = (pointer: Record<string, unknown>, evidence: SessionEvidence[], budget: number): string | undefined => {
-  const ranked = rankedEvidence(evidence).filter(({ slot }) => slot !== "recent");
+  // 每项都有固定 JSON 开销，最多按预算可容纳的项数尝试，避免大量约束导致平方级试排。
+  const ranked = rankedEvidence(evidence).filter(({ slot }) => slot !== "recent").slice(0, Math.ceil(budget / 50));
   const order = new Map(evidence.map((item, index) => [item.entryId, index]));
-  const encode = (count: number, width: number): string => {
+  const encode = (widths: number[]): string => {
     // 优先级决定哪些项入选，呈现顺序沿分支时间线，避免旧约束被误读成最新更正。
-    const selected = ranked.slice(0, count).sort((a, b) => order.get(a.item.entryId)! - order.get(b.item.entryId)!);
-    const items = selected.map(({ item, slot }): HandoffItem => {
+    const selected = ranked.slice(0, widths.length).map((row, i) => ({ ...row, width: widths[i] })).sort((a, b) => order.get(a.item.entryId)! - order.get(b.item.entryId)!);
+    const items = selected.map(({ item, slot, width }): HandoffItem => {
       const files = item.files.filter((file) => file.length <= Math.min(width, 240)).slice(0, 2);
       return {
         slot, kind: item.kind, entryId: item.entryId,
@@ -39,11 +40,25 @@ const renderHandoff = (pointer: Record<string, unknown>, evidence: SessionEviden
     });
     return encodeHistoryData({ ...pointer, handoff: { version: 1, trust: HANDOFF_TRUST, items } });
   };
-  // 优先让目标、更正和最近验证都有可读摘录。极小预算下保留其来源 ID。
+  // 基础摘录优先覆盖多个位置，再按重要性逐条扩展，短条目的余量可借给长条目。
   for (let count = ranked.length; count > 0; count--) {
-    for (const width of [360, 180, 90, ...(count <= 3 ? [48, 0] : [])]) {
-      const text = encode(count, width);
-      if (text.length <= budget) return text;
+    for (const minimum of count <= 3 ? [90, 48, 0] : [90]) {
+      const widths = Array<number>(count).fill(minimum);
+      let best = encode(widths);
+      if (best.length > budget) continue;
+      for (let i = 0; i < count; i++) {
+        for (const width of [360, 240, 180, 120, 90, 48]) {
+          if (width <= minimum) break;
+          widths[i] = width;
+          const text = encode(widths);
+          if (text.length <= budget) {
+            best = text;
+            break;
+          }
+          widths[i] = minimum;
+        }
+      }
+      return best;
     }
   }
   return undefined;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildHandoff } from "../src/core/handoff.ts";
+import { buildHandoff, supplementalEvidence } from "../src/core/handoff.ts";
 import { checkpointHandoff, renderLedger } from "../src/core/ledger.ts";
 import { recordsFromEntries, recordsFromProjectedEntries } from "../src/core/session.ts";
 import type { MessageLike, SessionEntryLike } from "../src/types.ts";
@@ -36,6 +36,36 @@ test("连续压缩时，用户更正、决定和最近的实际验证跨过大�
   const after = buildHandoff(passed, evidence, 6);
   const latest = checkpointHandoff(renderLedger(passed, "manual", "tail", 12000, after).text)!;
   assert.equal(latest.items.find((item) => item.slot === "observation")?.entryId, "pass");
+});
+
+test("跨窗保留多条限制、决定和验证，不让读取占位填满证据", () => {
+  const start = recordsFromEntries([
+    user("goal", "完成导入"), user("c1", "禁止上传原始内容"), user("c2", "必须兼容旧格式"), user("c3", "只改解析器"),
+    user("d", "决定采用现有库"), entry("test", { role: "bashExecution", command: "npm test", exitCode: 1, output: "FAIL loader" }),
+  ]);
+  let { evidence } = buildHandoff(start, [], 80);
+  for (let i = 0; i < 20; i++) {
+    const noise = recordsFromEntries(Array.from({ length: 48 }, (_, j) => readPair(i * 48 + j)).flat().concat(user("go" + i, "继续")));
+    evidence = buildHandoff(noise, evidence, 80).evidence;
+    const items = checkpointHandoff(renderLedger(noise, "threshold", "tail", 12000, { evidence }).text)!.items;
+    for (const { entryId } of start) assert.ok(items.some((row) => row.entryId === entryId), entryId);
+    assert.ok(evidence.filter((item) => item.excerpt === "[read]" || item.excerpt === "read").length <= 10);
+  }
+});
+
+test("长消息提取多个限制，已展示来源只补充缺失区间", () => {
+  const text = "必须支持离线。" + "背景。".repeat(210) + "禁止上传原始内容。" + "描述。".repeat(180) + "保留旧接口。";
+  const records = recordsFromEntries([user("goal", text)]);
+  const { evidence } = buildHandoff(records, [], 80);
+  for (const marker of ["必须支持离线", "禁止上传原始内容", "保留旧接口"]) assert.ok(evidence[0].excerpt.includes(marker));
+  const full = checkpointHandoff(renderLedger(records, "manual", "tail", 12000, { evidence }).text)!;
+  assert.deepEqual(supplementalEvidence(evidence, full), []);
+  full.items[0].excerpt = "必须支持离线。\n…\n保留旧接口。";
+  const rest = supplementalEvidence(evidence, full);
+  assert.match(rest[0].excerpt, /禁止上传原始内容/);
+  assert.doesNotMatch(rest[0].excerpt, /支持离线|旧接口/);
+  full.items[0].excerpt = "";
+  assert.equal(supplementalEvidence(evidence, full)[0].excerpt, evidence[0].excerpt);
 });
 
 test("交接只采用投影消息，并按同批工具调用配对命令和状态", () => {

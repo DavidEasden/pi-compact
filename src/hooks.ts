@@ -3,7 +3,7 @@ import type { ExtensionAPI, ProjectedSessionEntry, SessionEntry } from "@earendi
 import { loadConfig } from "./config.ts";
 import { estimateTokensFromChars, estimateTokensFromText, toolCallIds } from "./core/content.ts";
 import { deriveFacts, derivedFactKey } from "./core/derive.ts";
-import { buildHandoff } from "./core/handoff.ts";
+import { buildHandoff, supplementalEvidence } from "./core/handoff.ts";
 import { buildDetails, checkpointHandoff, renderLedger } from "./core/ledger.ts";
 import { hashRecords, recordsFromProjectedEntries } from "./core/session.ts";
 import { runtimeStats } from "./core/runtime-stats.ts";
@@ -451,8 +451,7 @@ export const registerHooks = (pi: ExtensionAPI): void => {
     if (summary) {
       // 宿主只投影最新 checkpoint。已在其中交接的来源不再进入系统提示。
       const embedded = lastCompaction === lastPiCompactEntry ? checkpointHandoff(lastCompaction?.summary) : undefined;
-      const shown = new Set(embedded?.items.map((item) => item.entryId));
-      const evidence = summary.evidence.filter((item) => !shown.has(item.entryId));
+      const evidence = supplementalEvidence(summary.evidence, embedded);
       const remaining = config.sessionSummary.maxChars - (embedded ? String(lastCompaction?.summary).length : 0);
       if (evidence.length && remaining > 2) summaryText = renderSessionSummary({ ...summary, evidence }, remaining);
     }
