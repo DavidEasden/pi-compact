@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { AutoRecallMode, HistorySettings, MemorySettings, PiCompactConfig, SessionSummarySettings, WindowSettings } from "./types.ts";
+import type { AutoRecallMode, MemorySettings, PiCompactConfig, SessionSummarySettings, WindowSettings } from "./types.ts";
 
 export const DEFAULT_CONFIG: PiCompactConfig = {
   enabled: true,
@@ -16,13 +16,8 @@ export const DEFAULT_CONFIG: PiCompactConfig = {
   memory: {
     enabled: true,
     pinnedInjection: true,
-    proposalsProvisionalOnly: true,
     hintMaxChars: 4000,
     deriveOnCompact: true,
-  },
-  history: {
-    autoRecallPrimaryOnly: true,
-    excludeInContext: true,
   },
   window: {
     manifest: true,
@@ -38,112 +33,192 @@ export const DEFAULT_CONFIG: PiCompactConfig = {
 const AUTO_RECALL_MODES = new Set<AutoRecallMode>(["full", "hint", "off"]);
 
 const configPath = (cwd: string): string => join(cwd, ".pi", "pi-compact.json");
+const globalConfigPath = (): string => join(homedir(), ".pi", "agent", "pi-compact.json");
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
 };
 
-const booleanField = (value: unknown, fallback: boolean): boolean => (typeof value === "boolean" ? value : fallback);
+const optionalBoolean = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined);
 
-const positiveInteger = (value: unknown, fallback: number, maximum: number): number => {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return fallback;
+const optionalPositiveInteger = (value: unknown, maximum: number): number | undefined => {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return undefined;
   return Math.min(value, maximum);
 };
 
-const normalizeAutoRecallMode = (parsed: Record<string, unknown>): AutoRecallMode => {
-  // 合法 autoRecallMode 优先；未配置时 autoRecall === false 映射为 off，否则使用默认提示模式。
-  if (typeof parsed.autoRecallMode === "string" && AUTO_RECALL_MODES.has(parsed.autoRecallMode as AutoRecallMode)) {
-    return parsed.autoRecallMode as AutoRecallMode;
+const optionalAutoRecallMode = (value: unknown): AutoRecallMode | undefined => {
+  if (typeof value !== "string" || !AUTO_RECALL_MODES.has(value as AutoRecallMode)) return undefined;
+  return value as AutoRecallMode;
+};
+
+type PartialMemorySettings = Partial<MemorySettings>;
+type PartialWindowSettings = Partial<WindowSettings>;
+type PartialSessionSummarySettings = Partial<SessionSummarySettings>;
+
+/** 只保留解析成功且类型合法的字段；缺失与非法字段都不出现在结果里，由下层配置/默认值补齐。 */
+interface PartialConfig {
+  enabled?: boolean;
+  overrideDefaultCompaction?: boolean;
+  summaryMaxChars?: number;
+  autoRecall?: boolean;
+  autoRecallMode?: AutoRecallMode;
+  autoRecallMaxChars?: number;
+  recallMaxResults?: number;
+  recallMaxChars?: number;
+  debug?: boolean;
+  memory?: PartialMemorySettings;
+  window?: PartialWindowSettings;
+  sessionSummary?: PartialSessionSummarySettings;
+}
+
+const parsePartialConfig = (parsed: Record<string, unknown>): PartialConfig => {
+  const partial: PartialConfig = {};
+  const set = <K extends keyof PartialConfig>(key: K, value: PartialConfig[K] | undefined): void => {
+    if (value !== undefined) partial[key] = value;
+  };
+  set("enabled", optionalBoolean(parsed.enabled));
+  set("overrideDefaultCompaction", optionalBoolean(parsed.overrideDefaultCompaction));
+  set("summaryMaxChars", optionalPositiveInteger(parsed.summaryMaxChars, 100_000));
+  set("autoRecall", optionalBoolean(parsed.autoRecall));
+  set("autoRecallMode", optionalAutoRecallMode(parsed.autoRecallMode));
+  set("autoRecallMaxChars", optionalPositiveInteger(parsed.autoRecallMaxChars, 50_000));
+  set("recallMaxResults", optionalPositiveInteger(parsed.recallMaxResults, 30));
+  set("recallMaxChars", optionalPositiveInteger(parsed.recallMaxChars, 100_000));
+  set("debug", optionalBoolean(parsed.debug));
+
+  const memoryNested = asRecord(parsed.memory) ?? {};
+  const memory: PartialMemorySettings = {};
+  const setMemory = <K extends keyof MemorySettings>(key: K, value: MemorySettings[K] | undefined): void => {
+    if (value !== undefined) memory[key] = value;
+  };
+  setMemory("enabled", optionalBoolean(memoryNested.enabled ?? parsed.memoryEnabled));
+  setMemory("pinnedInjection", optionalBoolean(memoryNested.pinnedInjection ?? parsed.memoryPinnedInjection));
+  setMemory("hintMaxChars", optionalPositiveInteger(memoryNested.hintMaxChars ?? parsed.memoryHintMaxChars, 50_000));
+  setMemory("deriveOnCompact", optionalBoolean(memoryNested.deriveOnCompact ?? parsed.memoryDeriveOnCompact));
+  if (Object.keys(memory).length > 0) partial.memory = memory;
+
+  const windowNested = asRecord(parsed.window) ?? {};
+  const window: PartialWindowSettings = {};
+  const manifest = optionalBoolean(windowNested.manifest ?? parsed.windowManifest);
+  if (manifest !== undefined) window.manifest = manifest;
+  if (Object.keys(window).length > 0) partial.window = window;
+
+  const summaryNested = asRecord(parsed.sessionSummary) ?? {};
+  const sessionSummary: PartialSessionSummarySettings = {};
+  const summaryEnabled = optionalBoolean(summaryNested.enabled);
+  if (summaryEnabled !== undefined) sessionSummary.enabled = summaryEnabled;
+  const summaryInject = optionalBoolean(summaryNested.inject);
+  if (summaryInject !== undefined) sessionSummary.inject = summaryInject;
+  const summaryMaxChars = optionalPositiveInteger(summaryNested.maxChars, 30_000);
+  if (summaryMaxChars !== undefined) sessionSummary.maxChars = summaryMaxChars;
+  const summaryMaxEvidence = optionalPositiveInteger(summaryNested.maxEvidence, 500);
+  if (summaryMaxEvidence !== undefined) sessionSummary.maxEvidence = Math.max(2, summaryMaxEvidence);
+  if (Object.keys(sessionSummary).length > 0) partial.sessionSummary = sessionSummary;
+
+  return partial;
+};
+
+type ParsedConfigFile =
+  | { ok: true; partial: PartialConfig }
+  | { ok: false; error: string; partial?: PartialConfig };
+
+/** 按 stat 指纹缓存解析结果，避免每个 hook 都重新读盘与 JSON.parse。 */
+const configFileCache = new Map<string, { key: string; result: ParsedConfigFile }>();
+/** 解析失败时沿用该路径上次成功解析的配置，避免一次手误把运行中的设置整体打回默认。 */
+const lastValidPartial = new Map<string, PartialConfig>();
+const configWarnings = new Map<string, string>();
+
+const statKeyOf = (path: string): string | undefined => {
+  try {
+    const stat = statSync(path, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return undefined;
   }
-  if (parsed.autoRecall === false) return "off";
-  return DEFAULT_CONFIG.autoRecallMode;
 };
 
-const normalizeMemory = (parsed: Record<string, unknown>): MemorySettings => {
-  const nested = asRecord(parsed.memory) ?? {};
-  return {
-    enabled: booleanField(nested.enabled ?? parsed.memoryEnabled, DEFAULT_CONFIG.memory.enabled),
-    pinnedInjection: booleanField(nested.pinnedInjection ?? parsed.memoryPinnedInjection, DEFAULT_CONFIG.memory.pinnedInjection),
-    proposalsProvisionalOnly: booleanField(
-      nested.proposalsProvisionalOnly ?? parsed.memoryProposalsProvisionalOnly,
-      DEFAULT_CONFIG.memory.proposalsProvisionalOnly,
-    ),
-    hintMaxChars: positiveInteger(nested.hintMaxChars ?? parsed.memoryHintMaxChars, DEFAULT_CONFIG.memory.hintMaxChars, 50_000),
-    deriveOnCompact: booleanField(nested.deriveOnCompact ?? parsed.memoryDeriveOnCompact, DEFAULT_CONFIG.memory.deriveOnCompact),
-  };
-};
-
-const normalizeHistory = (parsed: Record<string, unknown>): HistorySettings => {
-  const nested = asRecord(parsed.history) ?? {};
-  return {
-    autoRecallPrimaryOnly: booleanField(
-      nested.autoRecallPrimaryOnly ?? parsed.historyAutoRecallPrimaryOnly,
-      DEFAULT_CONFIG.history.autoRecallPrimaryOnly,
-    ),
-    excludeInContext: booleanField(
-      nested.excludeInContext ?? parsed.historyExcludeInContext,
-      DEFAULT_CONFIG.history.excludeInContext,
-    ),
-  };
-};
-
-const normalizeWindow = (parsed: Record<string, unknown>): WindowSettings => {
-  const nested = asRecord(parsed.window) ?? {};
-  return {
-    manifest: booleanField(nested.manifest ?? parsed.windowManifest, DEFAULT_CONFIG.window.manifest),
-  };
-};
-
-const normalizeSessionSummary = (parsed: Record<string, unknown>): SessionSummarySettings => {
-  const nested = asRecord(parsed.sessionSummary) ?? {};
-  return {
-    enabled: booleanField(nested.enabled, DEFAULT_CONFIG.sessionSummary.enabled),
-    inject: booleanField(nested.inject, DEFAULT_CONFIG.sessionSummary.inject),
-    maxChars: positiveInteger(nested.maxChars, DEFAULT_CONFIG.sessionSummary.maxChars, 30_000),
-    maxEvidence: Math.max(2, positiveInteger(nested.maxEvidence, DEFAULT_CONFIG.sessionSummary.maxEvidence, 500)),
-  };
-};
-
-const normalizeConfig = (value: unknown): PiCompactConfig => {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return DEFAULT_CONFIG;
-  const parsed = value as Record<string, unknown>;
-  return {
-    enabled: typeof parsed.enabled === "boolean" ? parsed.enabled : DEFAULT_CONFIG.enabled,
-    overrideDefaultCompaction: typeof parsed.overrideDefaultCompaction === "boolean"
-      ? parsed.overrideDefaultCompaction
-      : DEFAULT_CONFIG.overrideDefaultCompaction,
-    summaryMaxChars: positiveInteger(parsed.summaryMaxChars, DEFAULT_CONFIG.summaryMaxChars, 100_000),
-    autoRecall: typeof parsed.autoRecall === "boolean" ? parsed.autoRecall : DEFAULT_CONFIG.autoRecall,
-    autoRecallMode: normalizeAutoRecallMode(parsed),
-    autoRecallMaxChars: positiveInteger(parsed.autoRecallMaxChars, DEFAULT_CONFIG.autoRecallMaxChars, 50_000),
-    recallMaxResults: positiveInteger(parsed.recallMaxResults, DEFAULT_CONFIG.recallMaxResults, 30),
-    recallMaxChars: positiveInteger(parsed.recallMaxChars, DEFAULT_CONFIG.recallMaxChars, 100_000),
-    debug: typeof parsed.debug === "boolean" ? parsed.debug : DEFAULT_CONFIG.debug,
-    memory: normalizeMemory(parsed),
-    history: normalizeHistory(parsed),
-    window: normalizeWindow(parsed),
-    sessionSummary: normalizeSessionSummary(parsed),
-  };
-};
-
-export const loadConfig = (cwd: string): PiCompactConfig => {
-  const paths = [configPath(cwd), join(homedir(), ".pi", "agent", "pi-compact.json")];
-  for (const path of paths) {
-    if (!existsSync(path)) continue;
-    try {
-      return normalizeConfig(JSON.parse(readFileSync(path, "utf8")));
-    } catch {
-      return DEFAULT_CONFIG;
+const readConfigLayer = (path: string): ParsedConfigFile | undefined => {
+  const key = statKeyOf(path);
+  if (key === undefined) {
+    configFileCache.delete(path);
+    return undefined;
+  }
+  const cached = configFileCache.get(path);
+  if (cached?.key === key) return cached.result;
+  let result: ParsedConfigFile;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      result = { ok: false, error: "配置必须是 JSON 对象" };
+    } else {
+      const partial = parsePartialConfig(parsed as Record<string, unknown>);
+      lastValidPartial.set(path, partial);
+      result = { ok: true, partial };
     }
+  } catch (error) {
+    result = { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
-  return DEFAULT_CONFIG;
+  if (!result.ok) {
+    const previous = lastValidPartial.get(path);
+    if (previous) result = { ...result, partial: previous };
+  }
+  configFileCache.set(path, { key, result });
+  return result;
 };
+
+/** 读取并合并配置：默认值 < 全局配置 < 项目配置；只覆盖实际提供且合法的字段。 */
+export const loadConfig = (cwd: string): PiCompactConfig => {
+  const projectPath = configPath(cwd);
+  const globalPath = globalConfigPath();
+  const merged: PiCompactConfig = {
+    ...DEFAULT_CONFIG,
+    memory: { ...DEFAULT_CONFIG.memory },
+    window: { ...DEFAULT_CONFIG.window },
+    sessionSummary: { ...DEFAULT_CONFIG.sessionSummary },
+  };
+  let explicitAutoRecallMode = false;
+  const warnings: string[] = [];
+
+  const applyLayer = (path: string, label: string, file: ParsedConfigFile | undefined): void => {
+    if (!file) return;
+    if (!file.ok) {
+      warnings.push(`${label} 解析失败（${file.error}），已${file.partial ? "沿用上次有效配置" : "忽略该文件"}`);
+    }
+    const partial = file.partial;
+    if (!partial) return;
+    if (partial.enabled !== undefined) merged.enabled = partial.enabled;
+    if (partial.overrideDefaultCompaction !== undefined) merged.overrideDefaultCompaction = partial.overrideDefaultCompaction;
+    if (partial.summaryMaxChars !== undefined) merged.summaryMaxChars = partial.summaryMaxChars;
+    if (partial.autoRecall !== undefined) merged.autoRecall = partial.autoRecall;
+    if (partial.autoRecallMode !== undefined) {
+      merged.autoRecallMode = partial.autoRecallMode;
+      explicitAutoRecallMode = true;
+    }
+    if (partial.autoRecallMaxChars !== undefined) merged.autoRecallMaxChars = partial.autoRecallMaxChars;
+    if (partial.recallMaxResults !== undefined) merged.recallMaxResults = partial.recallMaxResults;
+    if (partial.recallMaxChars !== undefined) merged.recallMaxChars = partial.recallMaxChars;
+    if (partial.debug !== undefined) merged.debug = partial.debug;
+    if (partial.memory) merged.memory = { ...merged.memory, ...partial.memory };
+    if (partial.window) merged.window = { ...merged.window, ...partial.window };
+    if (partial.sessionSummary) merged.sessionSummary = { ...merged.sessionSummary, ...partial.sessionSummary };
+  };
+
+  applyLayer(globalPath, globalPath, readConfigLayer(globalPath));
+  applyLayer(projectPath, ".pi/pi-compact.json", readConfigLayer(projectPath));
+  // 兼容旧行为：仅配置 autoRecall=false 而没有显式 autoRecallMode 时，模式随之为 off。
+  if (!explicitAutoRecallMode && merged.autoRecall === false) merged.autoRecallMode = "off";
+  if (warnings.length > 0) configWarnings.set(cwd, warnings.join("；"));
+  else configWarnings.delete(cwd);
+  return merged;
+};
+
+/** 最近一次 loadConfig 遇到的配置问题（用于 UI 提示）；解析恢复后返回 undefined。 */
+export const configWarning = (cwd: string): string | undefined => configWarnings.get(cwd);
 
 export const scaffoldConfig = (cwd: string): void => {
   const path = configPath(cwd);
-  const globalPath = join(homedir(), ".pi", "agent", "pi-compact.json");
-  if (existsSync(path) || existsSync(globalPath)) return;
+  if (existsSync(path) || existsSync(globalConfigPath())) return;
   try {
     const directory = join(cwd, ".pi");
     mkdirSync(directory, { recursive: true });

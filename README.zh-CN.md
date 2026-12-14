@@ -15,7 +15,7 @@
 - 使用 Pi 自己计算的压缩边界、token accounting、持久化和恢复流程；checkpoint 携带审计元数据和有界的历史交接项。
 - 记录 WindowManifest（windowId、父窗口、保留边界、sourceCount、sourceHash、previousHash）。
 - 在压缩前检查工具调用与工具结果是否完整配对；发现不安全边界时优先回退到更早的安全边界，找不到任何安全边界才取消本次接管，避免破坏上下文。
-- 生成确定性的事件 ledger，不把规则提取结果伪装成目标、决策或已完成任务。规则派生只提取文件、命令、退出码、测试计数等不需要语义推断的字段，并带 provenance。
+- 生成确定性的事件 ledger，不把规则提取结果伪装成目标、决策或已完成任务。规则派生把当前窗口的文件路径聚合为一条记录，并提取命令、退出码、测试计数等不需要语义推断的字段，带 provenance。`/pi-compact-gc` 通过追加 resolve 事件清理过期或规则派生的 provisional 记录。
 - 历史记录区分 primary/derived：`compaction` 与 `branch_summary` 属于 derived，可用 `sourceClass` 过滤；thinking 保留在 raw 中，不进入默认搜索文本。
 - 提供 `pi_compact_recall` 工具，支持 list/search/read、entry ID、关键词、文件路径、消息类型、分页和原始 entry 回放；长 raw 可用 `offset`/`rawLimit` 分段读取。
 - 关键词检索按文字系统做 Unicode 归一化、ICU 分词和低权重词形模糊匹配；默认不做网络请求。可选的本地语义检索只在进程环境显式设置 `PI_COMPACT_EMBED_MODEL` 时启用，并与关键词结果混合排序。
@@ -123,13 +123,13 @@ pi install -l /absolute/path/to/pi-compact
 .pi/pi-compact.json
 ```
 
-配置优先级为：
+配置按字段逐层合并（嵌套对象也按子字段合并）：
 
-1. 当前项目的 `.pi/pi-compact.json`
+1. 内置默认值
 2. 全局的 `~/.pi/agent/pi-compact.json`
-3. 内置默认值
+3. 当前项目的 `.pi/pi-compact.json`
 
-扩展使用第一个存在的配置文件，并以默认值补齐缺失字段；项目配置与全局配置不会逐字段合并。如果项目配置存在但 JSON 无法解析，扩展使用默认配置，不会继续读取全局配置。
+只有实际出现且类型合法的字段会覆盖下层配置；非法值与未知字段会被忽略，因此在项目配置里只覆盖一个字段不会丢掉全局配置的其他设置。配置文件按 stat 指纹缓存，仅在文件变化时重新解析。某个配置文件 JSON 解析失败时：如果当前进程已缓存过该文件上次成功的解析结果，就沿用上次有效配置；否则忽略该文件。两种情况都会通过 UI 提醒一次（同一警告不重复弹），并继续使用其余层。因此损坏的项目配置不再屏蔽全局配置。
 
 默认配置如下：
 
@@ -147,13 +147,8 @@ pi install -l /absolute/path/to/pi-compact
   "memory": {
     "enabled": true,
     "pinnedInjection": true,
-    "proposalsProvisionalOnly": true,
     "hintMaxChars": 4000,
     "deriveOnCompact": true
-  },
-  "history": {
-    "autoRecallPrimaryOnly": true,
-    "excludeInContext": true
   },
   "window": {
     "manifest": true
@@ -182,18 +177,15 @@ pi install -l /absolute/path/to/pi-compact
 | `debug` | `false` | 是否输出扩展调试日志（只输出计数和字符数，不输出原文） |
 | `memory.enabled` | `true` | 是否启用长期记忆命令、工具读写与规则派生 |
 | `memory.pinnedInjection` | `true` | 是否在 `before_agent_start` 把用户写入的 pinned/active 权威记忆追加到系统提示；provisional、规则派生与模型提议记录永不注入。需要 `memory.enabled` |
-| `memory.proposalsProvisionalOnly` | `true` | 模型提议只能以 provisional 写入；即使设为 `false` 也不会自动升级为 active/pinned |
 | `memory.hintMaxChars` | `4000` | `before_agent_start` 注入权威记忆提示的字符预算 |
-| `memory.deriveOnCompact` | `true` | 压缩成功提交后是否在当前 session 写入规则派生的 provisional 记录（文件/命令/退出码/测试计数，以及用户原文中带持续性标记的偏好/约束/决策）；不跨 session 共享 |
-| `history.autoRecallPrimaryOnly` | `true` | 兼容旧配置；自动提示始终限定为当前分支已压缩的 primary 来源 |
-| `history.excludeInContext` | `true` | 兼容旧配置；自动提示始终排除保留区及已展示的命中 |
+| `memory.deriveOnCompact` | `true` | 压缩成功提交后是否在当前 session 写入规则派生的 provisional 记录（本窗口文件聚合为一条 `files:` 记录，另外包含命令/退出码/测试计数，以及用户原文中带持续性标记的偏好/约束/决策）；不跨 session 共享 |
 | `window.manifest` | `true` | 压缩成功提交后是否写入 WindowManifest 与窗口事件日志；取消不写入 |
 | `sessionSummary.enabled` | `true` | 是否在成功压缩后生成当前 session 的确定性工作摘要，并允许摘要工具查询 |
 | `sessionSummary.inject` | `true` | 开启时把交接包写入新 checkpoint，并在新请求开始时补充当前分支的其他证据。关闭时新 checkpoint 使用指针格式，已提交的 session 历史保持原样 |
 | `sessionSummary.maxChars` | `6000` | 交接包和后续补充摘要共享的字符预算，按完整 JSON 项裁剪 |
 | `sessionSummary.maxEvidence` | `80` | 每个 session 摘要最多保留的原文证据项数量，最少为 2，以保留初始用户请求和近期证据 |
 
-也接受扁平别名，例如 `memoryEnabled`、`memoryHintMaxChars`、`historyAutoRecallPrimaryOnly`、`windowManifest`。嵌套对象优先。数值配置必须是正安全整数；`sessionSummary.maxEvidence` 最少为 `2`。`summaryMaxChars`、`autoRecallMaxChars`、`recallMaxResults`、`recallMaxChars`、`memory.hintMaxChars`、`sessionSummary.maxChars`、`sessionSummary.maxEvidence` 的上限依次为 `100000`、`50000`、`30`、`100000`、`50000`、`30000`、`500`；超过上限的合法值会被截断，非法值会回退到默认值；未知配置项会被忽略。字符预算不是 token 预算。默认策略：记忆开启、模型提议仅 provisional；历史和摘要可通过工具按需查询，自动历史提示与用户确认的 pinned/active 权威记忆相互独立。旧注入配置不能重新启用已移除的 `context` hook。
+也接受扁平别名，例如 `memoryEnabled`、`memoryHintMaxChars`、`windowManifest`。嵌套对象优先。数值配置必须是正安全整数；`sessionSummary.maxEvidence` 最少为 `2`。`summaryMaxChars`、`autoRecallMaxChars`、`recallMaxResults`、`recallMaxChars`、`memory.hintMaxChars`、`sessionSummary.maxChars`、`sessionSummary.maxEvidence` 的上限依次为 `100000`、`50000`、`30`、`100000`、`50000`、`30000`、`500`；超过上限的合法值会被截断，非法值会被忽略并继续采用下层配置或默认值；未知配置项会被忽略。字符预算不是 token 预算。默认策略：记忆开启、模型提议仅 provisional；历史和摘要可通过工具按需查询，自动历史提示与用户确认的 pinned/active 权威记忆相互独立。旧注入配置不能重新启用已移除的 `context` hook。
 
 自动压缩阈值和保留尾部大小仍由 Pi 自身的 compaction settings 控制，本扩展不另设触发阈值。
 
@@ -217,6 +209,8 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 
 读取任一日志时，事件必须构成完整链：`seq` 从 1 起严格连续递增，`prevHash` 必须等于上一条被接受事件的 hash，且每条事件自身 hash 正确。遇到首个非法、重复、跳号或被篡改的事件即停止，只重放可信前缀。一旦存在这样的事件，该日志的后续追加会被拒绝并报出明确错误：用户必须先人工修复日志才能继续写入，扩展不会通过截断或重写日志来掩盖问题。EOF 处无法解析的半行仍被容忍——读取时跳过，下次追加前补齐换行，因此写入中途崩溃仍可恢复。
 
+写入会在日志锁内先校验现有链。进程内的可信前缀检查点（已校验前缀的字节长度与摘要）让同一进程后续追加只解析并校验新增字节；如果前缀摘要不匹配、日志被截断，或新增字节含坏事件，则退回全量重放并保持相同的拒绝规则。`create`+`pin` 与 `supersede`+`pin` 作为一次批量事务写入；记忆读取复用增量投影缓存并返回记录副本。
+
 ```text
 /remember 使用 pnpm 而不是 npm
 /remember pin kind:constraint 不要修改生产数据库
@@ -224,9 +218,11 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 /memories
 /memories status:pinned token
 /forget mem_abc
+/pi-compact-gc
+/pi-compact-gc derived
 ```
 
-`/remember` 支持 `pin`、`kind:`、`scope:workspace|session`、`priority:`、`supersede:<id>`；默认 scope 为 `workspace`。旧命令中的 `scope:project` 与 `scope:user` 作为兼容别名映射为 `workspace`，不代表跨工作区共享。`/memories` 可按 `status:`、`kind:` 和关键词过滤。`/forget` 将记忆标记为 resolved，不再出现在默认记忆查询中。这些命令只做本地确定性写入并通过 UI 通知，不触发模型 turn。
+`/remember` 支持 `pin`、`kind:`、`scope:workspace|session`、`priority:`、`supersede:<id>`；默认 scope 为 `workspace`。旧命令中的 `scope:project` 与 `scope:user` 作为兼容别名映射为 `workspace`，不代表跨工作区共享。`/memories` 可按 `status:`、`kind:` 和关键词过滤。`/forget` 将记忆标记为 resolved，不再出现在默认记忆查询中。`/pi-compact-gc` 通过追加 resolve 事件清理 provisional 记录，不删除或重写日志：默认清理超过 30 天 TTL 的模型/规则 provisional 记录；带 `derived` 参数时清理所有规则派生的 provisional 记录（包括聚合的 `files:` 记录）。用户写入的记忆永不被清理；旧事件仍保留在日志中，每次清理只追加 resolve 事件。这些命令只做本地确定性写入并通过 UI 通知，不触发模型 turn。
 
 记忆工具：
 
@@ -244,7 +240,7 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 
 换窗工具只在压缩成功回调之后发起一次续跑。工具批次被用户中止、压缩失败或取消、会话切换，或已有新输入时，不会擅自续跑；失败仍可使用 Pi 原生 `/compact` 重试。
 
-规则派生记忆带 `author=rule` 与 provenance，状态为 provisional，不是用户确认的事实；它们使用 `scope=session`，只在生成它们的 session 中可见。除文件、命令、测试计数外，提取器只从用户原文中挑选带有“偏好/默认/始终/本项目”等持续性标记的短句，归类为 preference、constraint 或 decision；不分析 assistant 自述，不从普通请求推断长期偏好，也会跳过疑似凭据内容。没有有效 sessionId 时不会自动生成。用户确认前始终保持 provisional，不会自动升级或注入；旧版写入的规则型 workspace provisional 记录会在下次成功压缩时标记为 resolved，用户写入的记录不受影响。
+规则派生记忆带 `author=rule` 与 provenance，状态为 provisional，不是用户确认的事实；它们使用 `scope=session`，只在生成它们的 session 中可见。当前窗口内出现的文件路径聚合为一条 `files:` provisional 记录；创建新的聚合记录时，同一 session 中仍 live 的旧 `rule:file`/`rule:files` provisional 记录会被 resolve，使默认列表只保留一条当前文件集合记录。命令、退出码与测试计数照常提取。除这些外，提取器只从用户原文中挑选带有“偏好/默认/始终/本项目”等持续性标记的短句，归类为 preference、constraint 或 decision；不分析 assistant 自述，不从普通请求推断长期偏好，也会跳过疑似凭据内容。没有有效 sessionId 时不会自动生成。用户确认前始终保持 provisional，不会自动升级或注入；旧版写入的规则型 workspace provisional 记录会在下次成功压缩时标记为 resolved，用户写入的记录不受影响。
 
 记忆写入有明确上限：正文超过 `8000` 字符会被拒绝而不是静默截断；`sourceEntryIds` 会去重并限制为 `64` 条 / `4096` 字符，截断状态会写入工具结果。同一 scope（`session` 范围还需同一 sessionId）下正文相同的模型提议只写入一条。模型或规则产生的 provisional 记录在 `30` 天后从默认列表与搜索中隐藏；显式查询 `status:provisional` 仍可返回，用户写入的记录不会因此过期。记忆搜索与读取的总输出上限为 `16000` 字符（含 JSON 元数据与转义），搜索对每条正文生成最多 `600` 字符的片段，被省略的内容可按 ID 读取。
 
@@ -423,6 +419,7 @@ src/core/window.ts       WindowManifest 与哈希链
 src/core/summary.ts      session 摘要的确定性提取、隔离存储、累积和搜索
 src/core/working.ts      权威记忆提示渲染
 src/core/memory-policy.ts 记忆写入上限、提议去重与 provisional TTL
+src/core/memory-gc.ts    过期/规则派生 provisional 记录的只追加清理（GC）
 src/core/runtime-stats.ts 本地缓存与服务商用量统计
 src/core/derive.ts       无语义推断的规则派生
 src/types.ts             共享类型
@@ -440,7 +437,8 @@ tests/                   单元测试
 - 记忆事件重放确定性、supersede/pin、EOF 半行容忍与断链后拒绝追加。
 - 窗口哈希链、记忆命令/工具入口、长 raw 分段读取。
 - 工具调用与工具结果的压缩边界校验。
-- 配置初始化与非法配置归一化，包括 memory/history/window。
+- 配置初始化、全局与项目配置的逐字段合并、非法字段忽略、JSON 损坏时沿用上次有效配置并只提醒一次，以及 memory/window/sessionSummary 归一化。
+- 追加写入的可信前缀检查点（增量校验、前缀篡改/截断回退）、`create`+`pin`/`supersede`+`pin` 批量写入、文件路径聚合派生与旧记录替换，以及 `/pi-compact-gc` 的只追加清理。
 - 通过模拟 hook 事件检查 `manual`、`threshold`、`overflow` 三种 compaction reason 及已中止请求。
 - 空 active lineage 不扩大搜索范围；没有 `context` hook，只有带来源 ID 的有界 session 摘录会按配置注入。
 - `before_agent_start` 的压缩指针与权威记忆注入，包括 provisional/规则/模型记录的排除与 `pinnedInjection` 关闭开关。

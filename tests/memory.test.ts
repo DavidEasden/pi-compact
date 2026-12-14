@@ -6,7 +6,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
-import { deriveFacts } from "../src/core/derive.ts";
+import { deriveFacts, planDerivedEvents } from "../src/core/derive.ts";
+import { collectMemoryGarbage } from "../src/core/memory-gc.ts";
 import { MEMORY_TOOL_MAX_CHARS } from "../src/core/memory-output.ts";
 import { boundSourceEntryIds, MEMORY_MAX_CONTENT_CHARS, MEMORY_MAX_SOURCE_ENTRY_IDS } from "../src/core/memory-policy.ts";
 import { projectMemories } from "../src/core/projector.ts";
@@ -386,7 +387,7 @@ test("规则派生只提取文件、命令、退出码和测试计数", () => {
     { type: "message", id: "b1", message: { role: "bashExecution", command: "npm test", output: "3 passed, 1 failed", exitCode: 1 } },
   ]);
   const facts = deriveFacts(records, "hash", "session-a");
-  assert.ok(facts.some((fact) => fact.payload.content === "file: src/a.ts"));
+  assert.ok(facts.some((fact) => fact.payload.content === "files: src/a.ts"));
   assert.ok(facts.some((fact) => fact.payload.content === "command: npm test exitCode=1"));
   assert.ok(facts.some((fact) => fact.payload.content === "tests: 3 passed, 1 failed"));
   assert.equal(facts.every((fact) => fact.payload.status === "provisional" && fact.payload.kind === "derived"), true);
@@ -400,13 +401,13 @@ test("规则派生只提取文件、命令、退出码和测试计数", () => {
     { type: "message", id: "b2", message: { role: "bashExecution", command: "npm test", output: "3 passed, 1 failed", exitCode: 1 } },
   ]);
   const repeatedFacts = deriveFacts(repeatedWindow, "later-hash", "session-a");
-  for (const content of ["file: src/a.ts", "command: npm test exitCode=1", "tests: 3 passed, 1 failed"]) {
+  for (const content of ["files: src/a.ts", "command: npm test exitCode=1", "tests: 3 passed, 1 failed"]) {
     const first = facts.find((fact) => fact.payload.content === content)!;
     const later = repeatedFacts.find((fact) => fact.payload.content === content)!;
     assert.equal(later.recordId, first.recordId, `${content} keeps a stable identity across windows`);
     assert.equal(later.payload.provenance, first.payload.provenance);
   }
-  assert.equal(repeatedFacts.filter((fact) => fact.payload.content === "file: src/a.ts").length, 1);
+  assert.equal(repeatedFacts.filter((fact) => fact.payload.content === "files: src/a.ts").length, 1);
 });
 
 test("只从用户明确且带持续性标记的原文提取偏好、约束和决策候选", () => {
@@ -973,4 +974,167 @@ test("boundSourceEntryIds 去重并限制条数与总字符", () => {
   const chars = boundSourceEntryIds(["x".repeat(4096), "y"]);
   assert.equal(chars.truncated, true);
   assert.deepEqual(chars.ids, ["x".repeat(4096)]);
+});
+
+test("可信前缀检查点校验新增字节，发现前缀篡改与截断后回退全量校验", () => {
+  const cwd = tempCwd();
+  try {
+    for (let i = 0; i < 3; i++) {
+      appendMemoryEvent(cwd, { type: "create", recordId: `mem_cp_${i}`, author: "user", payload: createPayload(`content-${i}`) });
+    }
+    appendMemoryEvent(cwd, { type: "create", recordId: "mem_cp_3", author: "user", payload: createPayload("content-3") });
+    const events = readMemoryEvents(cwd);
+    assert.deepEqual(events.map((item) => item.seq), [1, 2, 3, 4]);
+    assert.equal(events[3].prevHash, events[2].hash);
+
+    // 同字节长度篡改已缓存前缀：摘要失配后回退全量校验，发现坏行并拒绝追加。
+    const log = memoryLogPath(cwd);
+    const original = readFileSync(log, "utf8");
+    const tampered = original.replace("content-1", "contemX-1");
+    assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(original));
+    writeFileSync(log, tampered);
+    const before = lineCount(log);
+    assert.throws(
+      () => appendMemoryEvent(cwd, { type: "create", recordId: "mem_cp_bad", author: "user", payload: createPayload("bad") }),
+      /可信前缀之后存在不接受的事件.*已拒绝追加/,
+    );
+    assert.equal(lineCount(log), before);
+    assert.equal(readFileSync(log, "utf8").includes("mem_cp_bad"), false);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+
+  const truncateCwd = tempCwd();
+  try {
+    for (let i = 0; i < 3; i++) {
+      appendMemoryEvent(truncateCwd, { type: "create", recordId: `mem_t_${i}`, author: "user", payload: createPayload(`t-${i}`) });
+    }
+    const log = memoryLogPath(truncateCwd);
+    const lines = readFileSync(log, "utf8").split("\n").filter(Boolean);
+    // 截断到合法前缀：缓存长度不再匹配，回退全量校验后按剩余末条续接。
+    writeFileSync(log, `${lines.slice(0, 2).join("\n")}\n`);
+    appendMemoryEvent(truncateCwd, { type: "create", recordId: "mem_t_new", author: "user", payload: createPayload("t-new") });
+    const events = readMemoryEvents(truncateCwd);
+    assert.deepEqual(events.map((item) => item.recordId), ["mem_t_0", "mem_t_1", "mem_t_new"]);
+    assert.deepEqual(events.map((item) => item.seq), [1, 2, 3]);
+    assert.equal(events[2].prevHash, events[1].hash);
+
+    // 模拟其他进程合法追加后，本进程继续追加仍保持连续链。
+    appendMemoryEvent(truncateCwd, { type: "create", recordId: "mem_t_new2", author: "user", payload: createPayload("t-new2") });
+    assert.deepEqual(readMemoryEvents(truncateCwd).map((item) => item.seq), [1, 2, 3, 4]);
+    assert.equal(loadMemories(truncateCwd).some((record) => record.id === "mem_t_new2"), true);
+  } finally {
+    rmSync(truncateCwd, { recursive: true, force: true });
+  }
+});
+
+test("窗口日志的可信前缀检查点同样拒绝前缀篡改", () => {
+  const cwd = tempCwd();
+  try {
+    appendWindowEvent(cwd, windowManifest(1));
+    appendWindowEvent(cwd, windowManifest(2));
+    const log = windowLogPath(cwd);
+    const original = readFileSync(log, "utf8");
+    const tampered = original.replace("\"win_1\"", "\"win_X\"");
+    assert.equal(Buffer.byteLength(tampered), Buffer.byteLength(original));
+    writeFileSync(log, tampered);
+    const before = lineCount(log);
+    assert.throws(
+      () => appendWindowEvent(cwd, windowManifest(3)),
+      /可信前缀之后存在不接受的事件.*已拒绝追加/,
+    );
+    assert.equal(lineCount(log), before);
+    assert.equal(readFileSync(log, "utf8").includes("win_3"), false);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+
+test("规则派生把窗口内文件路径聚合为一条 files 记录", () => {
+  const records = recordsFromEntries([
+    { type: "message", id: "f1", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "src/a.ts" } }] } },
+    { type: "message", id: "f2", message: { role: "assistant", content: [{ type: "toolCall", id: "c2", name: "read", arguments: { path: "src/b.ts" } }] } },
+    { type: "message", id: "f3", message: { role: "assistant", content: [{ type: "toolCall", id: "c3", name: "read", arguments: { path: "src/a.ts" } }] } },
+  ]);
+  const drafts = deriveFacts(records, "hash", "session-files");
+  const fileDrafts = drafts.filter((draft) => draft.payload.provenance === "rule:files");
+  assert.equal(fileDrafts.length, 1);
+  assert.equal(fileDrafts[0].payload.content, "files: src/a.ts src/b.ts");
+  assert.deepEqual(fileDrafts[0].payload.sourceEntryIds, ["f1", "f2"]);
+  assert.equal(drafts.some((draft) => draft.payload.content.startsWith("file: ")), false);
+});
+
+test("新的聚合 files 记录会替换同会话旧的 rule:file/rule:files 记录", () => {
+  const base: MemoryRecord = {
+    id: "x", kind: "derived", content: "x", scope: "session", status: "provisional", priority: "low",
+    author: "rule", sourceEntryIds: [], sourceHash: "h", createdAt: "2024-01-01T00:00:00.000Z",
+    updatedAt: "2024-01-01T00:00:00.000Z", version: 1, pinned: false, sessionId: "s1", provenance: "rule:file",
+  };
+  const existing: MemoryRecord[] = [
+    { ...base, id: "mem_rule_old_file", content: "file: src/old.ts" },
+    { ...base, id: "mem_rule_old_files", content: "files: src/old2.ts", provenance: "rule:files" },
+    { ...base, id: "mem_rule_other_session", content: "file: src/other.ts", sessionId: "s2" },
+    { ...base, id: "mem_user_keep", content: "file: keep", author: "user", provenance: "user:/remember" },
+  ];
+  const records = recordsFromEntries([
+    { type: "message", id: "a1", message: { role: "assistant", content: [{ type: "toolCall", id: "c1", name: "read", arguments: { path: "src/new.ts" } }] } },
+  ]);
+  const drafts = deriveFacts(records, "h2", "s1");
+  const plan = planDerivedEvents(existing, drafts, "s1");
+  const resolves = plan.events.filter((event) => event.type === "resolve").map((event) => event.recordId).sort();
+  assert.deepEqual(resolves, ["mem_rule_old_file", "mem_rule_old_files"]);
+  const creates = plan.events.filter((event) => event.type === "create");
+  assert.equal(creates.length, 1);
+  assert.equal(plan.createdCount, 1);
+  assert.equal((creates[0].payload as { content: string }).content, "files: src/new.ts");
+  assert.equal(creates[0].author, "rule");
+
+  // 相同内容再次规划时不重复创建也不重复 resolve。
+  const replay = planDerivedEvents(
+    [...existing, { ...base, id: creates[0].recordId, content: "files: src/new.ts", provenance: "rule:files" }],
+    drafts,
+    "s1",
+  );
+  assert.equal(replay.events.length, 0);
+  assert.equal(replay.createdCount, 0);
+});
+
+test("GC 只 resolve 目标 provisional 记录，保留用户记忆与日志链", async () => {
+  const cwd = tempCwd();
+  try {
+    const old = new Date(Date.now() - 40 * 86_400_000).toISOString();
+    const recent = new Date().toISOString();
+    appendMemoryEvent(cwd, { type: "create", recordId: "mem_gc_old_rule", author: "rule", ts: old, sessionId: "s1", payload: { kind: "derived", content: "旧派生", scope: "session", status: "provisional", priority: "low", sourceEntryIds: [], sourceHash: "1" } });
+    appendMemoryEvent(cwd, { type: "create", recordId: "mem_gc_old_model", author: "model", ts: old, payload: { kind: "fact", content: "旧提议", scope: "workspace", status: "provisional", priority: "normal", sourceEntryIds: [], sourceHash: "2" } });
+    appendMemoryEvent(cwd, { type: "create", recordId: "mem_gc_new_rule", author: "rule", ts: recent, sessionId: "s1", payload: { kind: "derived", content: "新派生", scope: "session", status: "provisional", priority: "low", sourceEntryIds: [], sourceHash: "3" } });
+    appendMemoryEvent(cwd, { type: "create", recordId: "mem_gc_user", author: "user", ts: old, payload: { kind: "fact", content: "用户记忆", scope: "workspace", status: "active", priority: "normal", sourceEntryIds: [], sourceHash: "4" } });
+
+    const expired = collectMemoryGarbage(cwd, "expired", "s1");
+    assert.equal(expired.resolved, 2);
+    const afterExpired = loadMemories(cwd);
+    assert.equal(afterExpired.find((record) => record.id === "mem_gc_old_rule")?.status, "resolved");
+    assert.equal(afterExpired.find((record) => record.id === "mem_gc_old_model")?.status, "resolved");
+    assert.equal(afterExpired.find((record) => record.id === "mem_gc_new_rule")?.status, "provisional");
+    assert.equal(afterExpired.find((record) => record.id === "mem_gc_user")?.status, "active");
+    assert.deepEqual(readMemoryEvents(cwd).map((item) => item.seq), [1, 2, 3, 4, 5, 6]);
+
+    const derived = collectMemoryGarbage(cwd, "derived", "s1");
+    assert.equal(derived.resolved, 1);
+    assert.equal(loadMemories(cwd).find((record) => record.id === "mem_gc_new_rule")?.status, "resolved");
+    assert.equal(loadMemories(cwd).find((record) => record.id === "mem_gc_user")?.status, "active");
+    assert.equal(collectMemoryGarbage(cwd, "derived", "s1").resolved, 0);
+
+    const notes: string[] = [];
+    const { commands } = registerMemoryHarness();
+    const ctx = memoryCtx(cwd, "s1", notes);
+    appendMemoryEvent(cwd, { type: "create", recordId: "mem_gc_cmd", author: "rule", ts: recent, sessionId: "s1", payload: { kind: "derived", content: "待命令清理", scope: "session", status: "provisional", priority: "low", sourceEntryIds: [], sourceHash: "5" } });
+    await commands.get("pi-compact-gc").handler("derived", ctx);
+    assert.match(notes.at(-1) ?? "", /已 resolve 1 条/);
+    assert.equal(loadMemories(cwd).find((record) => record.id === "mem_gc_cmd")?.status, "resolved");
+    await commands.get("pi-compact-gc").handler("bogus", ctx);
+    assert.match(notes.at(-1) ?? "", /用法/);
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
 });

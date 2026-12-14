@@ -15,7 +15,7 @@ The core of `pi-compact` is long-term memory. Compaction manages window capacity
 - Reuses Pi's own boundary calculation, token accounting, persistence, and recovery flow. The checkpoint carries audit metadata and a bounded handoff.
 - Records a WindowManifest (`windowId`, parent window, retained boundary, `sourceCount`, `sourceHash`, `previousHash`).
 - Verifies that tool calls and tool results are fully paired before compacting; on unsafe boundaries it falls back to an earlier safe boundary first and only cancels when no safe boundary exists, to avoid breaking context.
-- Produces a deterministic event ledger and never infers work completion or semantic conclusions. Rule-derived records extract files, commands, exit codes, and test counts, plus user sentences carrying explicit durability markers, and stay provisional with provenance. They are session-scoped and never shared across sessions.
+- Produces a deterministic event ledger and never infers work completion or semantic conclusions. Rule-derived records aggregate the files seen in a window into a single record and also extract commands, exit codes, and test counts, plus user sentences carrying explicit durability markers; they stay provisional with provenance and are session-scoped. `/pi-compact-gc` resolves expired or rule-derived provisional records by appending resolve events.
 - History records distinguish `primary` vs `derived`: `compaction` and `branch_summary` are derived and can be filtered with `sourceClass`; thinking remains in `raw` but not in default search text.
 - Provides the `pi_compact_recall` tool with list/search/read, entry-ID lookup, keyword search, file-path and kind filters, pagination, and raw-entry replay. Long raw entries support `offset`/`rawLimit`.
 - Keyword search uses Unicode normalization, ICU segmentation, and low-weight morphological fallback across supported scripts. Optional local semantic retrieval is enabled only by the process environment variable `PI_COMPACT_EMBED_MODEL`, and is blended with keyword ranking.
@@ -123,13 +123,13 @@ On first startup, if there is no project config and no global config in the user
 .pi/pi-compact.json
 ```
 
-Config lookup order:
+Config sources are merged field by field (nested objects are also merged per field):
 
-1. Current project `.pi/pi-compact.json`
+1. Built-in defaults
 2. Global `~/.pi/agent/pi-compact.json`
-3. Built-in defaults
+3. Current project `.pi/pi-compact.json`
 
-The extension uses the first existing config file and fills in missing fields with defaults; project and global configs are not merged field-by-field. If the project config exists but cannot be parsed as JSON, the extension falls back to the default config and does not read the global one.
+Only fields actually present with a valid type override lower layers; invalid values and unknown fields are ignored, so a project config can override a single field without discarding the rest of the global config. Config files are cached by stat fingerprint and re-read only when they change. If a config file cannot be parsed as JSON, the extension keeps that file's last valid parsed config when the running process already cached one, otherwise it ignores that file; in both cases it shows a UI warning once per distinct warning and continues with the remaining layers. A malformed project config therefore no longer hides the global config.
 
 Default config:
 
@@ -147,13 +147,8 @@ Default config:
   "memory": {
     "enabled": true,
     "pinnedInjection": true,
-    "proposalsProvisionalOnly": true,
     "hintMaxChars": 4000,
     "deriveOnCompact": true
-  },
-  "history": {
-    "autoRecallPrimaryOnly": true,
-    "excludeInContext": true
   },
   "window": {
     "manifest": true
@@ -182,18 +177,15 @@ Config fields:
 | `debug` | `false` | Whether to print extension debug logs (counts and character totals only; never original text) |
 | `memory.enabled` | `true` | Enables durable memory commands, tool reads/writes, and rule derivation |
 | `memory.pinnedInjection` | `true` | Append user-authored pinned/active authoritative memories to the system prompt on `before_agent_start`. Provisional, rule-derived, and model-proposed records are never injected. Requires `memory.enabled` |
-| `memory.proposalsProvisionalOnly` | `true` | Model proposals can only be written as provisional; even `false` does not auto-promote them to active/pinned |
 | `memory.hintMaxChars` | `4000` | Character budget for the authoritative-memory hint injected on `before_agent_start` |
-| `memory.deriveOnCompact` | `true` | Write rule-derived provisional records into the current session after a successful compaction (files, commands, exit codes, test counts, and user sentences with durability markers); never shared across sessions |
-| `history.autoRecallPrimaryOnly` | `true` | Compatibility field; hints always use compacted primary sources on the current branch |
-| `history.excludeInContext` | `true` | Compatibility field; hints always exclude retained entries and visible matches |
+| `memory.deriveOnCompact` | `true` | Write rule-derived provisional records into the current session after a successful compaction (one aggregated `files:` record for the window, plus commands, exit codes, test counts, and user sentences with durability markers); never shared across sessions |
 | `window.manifest` | `true` | Write WindowManifest and the window event log after successful compaction; cancellation writes neither |
 | `sessionSummary.enabled` | `true` | Whether to generate a deterministic work summary for the current session after a successful compaction and expose it to the summary tool |
 | `sessionSummary.inject` | `true` | Embed a handoff in new checkpoints and supplement it with current-branch evidence on subsequent requests. Turning this off selects pointer-only mode for new checkpoints. Existing entries retain their original content |
 | `sessionSummary.maxChars` | `6000` | Shared character budget for the checkpoint handoff and supplemental summary, fitted at whole JSON items |
 | `sessionSummary.maxEvidence` | `80` | Maximum original-text evidence items kept per session summary, minimum `2`, preserving the initial user request and recent evidence |
 
-Flat aliases such as `memoryEnabled`, `memoryHintMaxChars`, `historyAutoRecallPrimaryOnly`, and `windowManifest` are also accepted; nested objects win. Numeric fields must be positive safe integers; `sessionSummary.maxEvidence` is at least `2`. The caps for `summaryMaxChars`, `autoRecallMaxChars`, `recallMaxResults`, `recallMaxChars`, `memory.hintMaxChars`, `sessionSummary.maxChars`, and `sessionSummary.maxEvidence` are `100000`, `50000`, `30`, `100000`, `50000`, `30000`, and `500` respectively; legal values above a cap are clamped, invalid values fall back to defaults, and unknown fields are ignored. Char budgets are not token budgets. Defaults enable memory and keep model proposals provisional; history and summaries are queried through tools on demand, and bounded history hints are separate from user-confirmed pinned/active memories. Legacy injection settings still cannot restore the removed `context` hook.
+Flat aliases such as `memoryEnabled`, `memoryHintMaxChars`, and `windowManifest` are also accepted; nested objects win. Numeric fields must be positive safe integers; `sessionSummary.maxEvidence` is at least `2`. The caps for `summaryMaxChars`, `autoRecallMaxChars`, `recallMaxResults`, `recallMaxChars`, `memory.hintMaxChars`, `sessionSummary.maxChars`, and `sessionSummary.maxEvidence` are `100000`, `50000`, `30`, `100000`, `50000`, `30000`, and `500` respectively; legal values above a cap are clamped, invalid values are ignored so the lower layer or default applies, and unknown fields are ignored. Char budgets are not token budgets. Defaults enable memory and keep model proposals provisional; history and summaries are queried through tools on demand, and bounded history hints are separate from user-confirmed pinned/active memories. Legacy injection settings still cannot restore the removed `context` hook.
 
 The automatic compaction threshold and retained-tail size are still controlled by Pi's own compaction settings; this extension does not set its own trigger threshold.
 
@@ -217,6 +209,8 @@ Appends to `memory.jsonl` (and `windows.jsonl`) are guarded by a per-log synchro
 
 When reading either log, events must form an unbroken chain: `seq` starts at 1 and increases by exactly one, `prevHash` must equal the previous accepted event's hash, and each event's own hash must be correct. Reading stops at the first invalid, duplicated, skipped, or tampered event and only replays the trusted prefix. Once such an event exists, further appends to that log are rejected with an explicit error: the user must repair the log by hand before writing again, and the extension never truncates or rewrites the log to hide the problem. An unparsable half-line at EOF is still tolerated — it is skipped on read and the next append seals it, so a crash mid-write remains recoverable.
 
+Appends hold the log lock and validate the existing chain before writing. A process-local trusted-prefix checkpoint (verified prefix byte length + digest) lets later appends in the same process parse and verify only the newly appended bytes; if the prefix digest does not match, the log was truncated, or the new bytes contain a bad event, validation falls back to a full replay and the same rejection rules apply. `create`+`pin` and `supersede`+`pin` are written as one batch transaction, and memory reads reuse an incremental projection cache while returning copied records.
+
 ```text
 /remember use pnpm instead of npm
 /remember pin kind:constraint do not change the production database
@@ -224,9 +218,11 @@ When reading either log, events must form an unbroken chain: `seq` starts at 1 a
 /memories
 /memories status:pinned token
 /forget mem_abc
+/pi-compact-gc
+/pi-compact-gc derived
 ```
 
-`/remember` accepts `pin`, `kind:`, `scope:`, `priority:`, and `supersede:<id>`. `/memories` can filter by `status:`, `kind:`, and keywords. `/forget` marks a memory as resolved so it leaves default memory queries. These commands only perform deterministic local writes and UI notifications; they do not trigger a model turn.
+`/remember` accepts `pin`, `kind:`, `scope:`, `priority:`, and `supersede:<id>`. `/memories` can filter by `status:`, `kind:`, and keywords. `/forget` marks a memory as resolved so it leaves default memory queries. `/pi-compact-gc` resolves provisional records without deleting or rewriting the log: by default it resolves model- or rule-authored provisional records older than the 30-day TTL; with `derived` it resolves all rule-derived provisional records (including the aggregated `files:` record). User-authored memories are never touched; old events remain in the log and each cleanup appends resolve events. These commands only perform deterministic local writes and UI notifications; they do not trigger a model turn.
 
 Memory tools:
 
@@ -238,7 +234,7 @@ Memory tools:
 | `pi_memory_update` | Can only edit/resolve the model's own provisional proposals |
 | `pi_compact_new_context` | Requests compaction after all tools in the batch finish, then resumes the task on success; if unsupported, suggests `/compact` |
 
-Rule-derived memories have `author=rule` and provenance, stay provisional, and are not user-confirmed facts. They use `scope=session` and are visible only in the session that produced them. Beyond files, commands, and test counts, the extractor only picks short user sentences carrying durability markers such as “prefer”, “by default”, “always”, or “in this project”, classifying them as preference, constraint, or decision. It does not analyze assistant narration, does not infer long-term preferences from ordinary requests, and skips suspected credential content. Without a valid session ID nothing is derived. Records stay provisional until the user confirms them and are never injected as authoritative memory; legacy rule-derived workspace provisional records are marked resolved on the next successful compaction, while user-written records are untouched.
+Rule-derived memories have `author=rule` and provenance, stay provisional, and are not user-confirmed facts. They use `scope=session` and are visible only in the session that produced them. Files seen in a window are aggregated into one `files:` provisional record; when a new aggregated record is created, previous live `rule:file`/`rule:files` provisional records in the same session are resolved, so the default list keeps a single current file-set record. Commands, exit codes, and test counts are extracted as before. Beyond those, the extractor only picks short user sentences carrying durability markers such as “prefer”, “by default”, “always”, or “in this project”, classifying them as preference, constraint, or decision. It does not analyze assistant narration, does not infer long-term preferences from ordinary requests, and skips suspected credential content. Without a valid session ID nothing is derived. Records stay provisional until the user confirms them and are never injected as authoritative memory; legacy rule-derived workspace provisional records are marked resolved on the next successful compaction, while user-written records are untouched.
 
 Durable-memory writes are bounded. A memory body over `8000` characters is rejected rather than truncated. `sourceEntryIds` are deduplicated and capped at `64` entries / `4096` characters, with truncation reported in the tool result. Model proposals with identical content in the same scope (and session, for `scope:session`) are written once. Provisional records authored by the model or rules leave default lists and search after `30` days; explicit `status:provisional` queries still return them, and user-authored records never expire this way. Memory search and read output is capped at `16000` characters including JSON metadata and escaping; search excerpts are limited to `600` characters per body, and omitted content can be read by ID.
 
@@ -417,6 +413,7 @@ src/core/window.ts       WindowManifest and hash chain
 src/core/summary.ts      Deterministic session-summary extraction, isolated storage, accumulation, and search
 src/core/working.ts      Authoritative-memory hint rendering
 src/core/memory-policy.ts Memory write limits, proposal deduplication, and provisional TTL
+src/core/memory-gc.ts   Resolve-only GC for expired or rule-derived provisional records
 src/core/runtime-stats.ts Local cache and provider usage counters
 src/core/derive.ts       Non-semantic rule derivation
 src/types.ts             Shared types
@@ -434,7 +431,8 @@ Verified so far:
 - Deterministic memory-event replay, supersede/pin, EOF half-line tolerance, and rejected appends after a chain break.
 - Window hash chain, memory command/tool entry points, and sliced long-raw reads.
 - Compaction boundary checks for tool calls and tool results.
-- Config scaffolding and normalization of invalid configs, including memory/history/window.
+- Config scaffolding, field-level merging of global and project configs, ignored invalid fields, malformed-JSON last-valid retention with one-time UI warnings, and normalization of memory/window/sessionSummary.
+- Trusted-prefix append checkpoints (incremental verification, prefix tampering/truncation fallback), batched create+pin/supersede+pin writes, aggregated `files:` derivation with old file-record replacement, and `/pi-compact-gc` resolve-only cleanup.
 - `manual`, `threshold`, and `overflow` compaction reasons plus aborted requests, via simulated hook events.
 - Empty active lineage does not widen the search; no `context` hook is registered, and only bounded session excerpts with source IDs are injected according to configuration.
 - `before_agent_start` compaction-pointer, session-summary, and authority-memory injection, including exclusion of provisional/rule/model records, the `pinnedInjection`/`sessionSummary.inject` off switches, and ordering of `pi_compact_authority` and `pi_compact_context`.

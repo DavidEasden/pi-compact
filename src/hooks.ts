@@ -1,8 +1,8 @@
 import { statSync } from "node:fs";
 import type { ExtensionAPI, ProjectedSessionEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { loadConfig } from "./config.ts";
+import { configWarning, loadConfig } from "./config.ts";
 import { estimateTokensFromChars, estimateTokensFromText, toolCallIds } from "./core/content.ts";
-import { deriveFacts, derivedFactKey } from "./core/derive.ts";
+import { deriveFacts, planDerivedEvents } from "./core/derive.ts";
 import { buildHandoff, supplementalEvidence } from "./core/handoff.ts";
 import { buildDetails, checkpointHandoff, renderLedger } from "./core/ledger.ts";
 import { hashRecords, recordsFromProjectedEntries } from "./core/session.ts";
@@ -189,27 +189,10 @@ const persistDerived = (
     for (const record of legacyWorkspaceRules) {
       pending.push({ type: "resolve", recordId: record.id, author: "rule", sessionId, payload: {} });
     }
-    const existing = new Set(existingRecords.map((record) => record.id));
-    // 只在同一 session 内按事实内容去重；其他 session 的同内容事实仍需各自可见。
-    const existingFacts = new Set(existingRecords
-      .filter((record) => record.author === "rule" && record.scope === "session" && record.sessionId === sessionId)
-      .map((record) => derivedFactKey(record.content)));
     const drafts = deriveFacts(records, sourceHash, sessionId);
-    let createdCount = 0;
-    for (const draft of drafts) {
-      const factKey = derivedFactKey(draft.payload.content);
-      if (existing.has(draft.recordId) || existingFacts.has(factKey)) continue;
-      pending.push({
-        type: "create",
-        recordId: draft.recordId,
-        author: "rule",
-        sessionId,
-        payload: draft.payload,
-      });
-      existing.add(draft.recordId);
-      existingFacts.add(factKey);
-      createdCount += 1;
-    }
+    const plan = planDerivedEvents(existingRecords, drafts, sessionId);
+    pending.push(...plan.events);
+    const createdCount = plan.createdCount;
     // 一次事务追加本批次全部事件，避免每条事件都重读并重新校验整份日志。
     if (pending.length > 0) appendMemoryEvents(cwd, pending);
     return {
@@ -226,6 +209,21 @@ const persistDerived = (
 // 不依赖 LLM 或 SQLite，仅用内存 Map 跟踪 cache key。
 const injectionCache = new Map<string, Injection>();
 const INJECTION_CACHE_MAX = 32; // 覆盖多个并发 session，按 LRU 淘汰
+
+// 配置解析失败提示去重：同一 cwd 的同一警告只提醒一次，配置修复后允许再次提醒。
+const notifiedConfigWarnings = new Map<string, string>();
+
+/** 在已调用 loadConfig(cwd) 之后提示最近一次配置问题（同一警告不重复提醒）。 */
+export const notifyConfigIssue = (ctx: any, cwd: string): void => {
+  const warning = configWarning(cwd);
+  if (!warning) {
+    notifiedConfigWarnings.delete(cwd);
+    return;
+  }
+  if (notifiedConfigWarnings.get(cwd) === warning) return;
+  notifiedConfigWarnings.set(cwd, warning);
+  ctx.ui?.notify?.(`pi-compact: ${warning}`, "warning");
+};
 
 const rememberInjection = (key: string, value: Injection): void => {
   injectionCache.delete(key);
@@ -351,6 +349,7 @@ const readInjectionSummary = (cwd: string, sessionId: string, compactionIds: str
 };
 
 export const clearInjectionReadCaches = (): void => {
+  injectionCache.clear();
   readCache.clear();
   readCacheBytes = 0;
   memoryReader.clear();
@@ -413,6 +412,7 @@ export const registerHooks = (pi: ExtensionAPI): void => {
 
   pi.on("before_agent_start", (event: any, ctx: any) => {
     const config = loadConfig(ctx.cwd);
+    notifyConfigIssue(ctx, ctx.cwd);
     if (!config.enabled) return;
 
     const sessionId = sessionIdOf(ctx);

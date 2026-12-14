@@ -3,10 +3,11 @@ import { Type } from "typebox";
 import { registerNewContext } from "./new-context.ts";
 import { loadConfig } from "./config.ts";
 import { clip } from "./core/content.ts";
+import { collectMemoryGarbage } from "./core/memory-gc.ts";
 import { formatMemoryRead, formatMemorySearch } from "./core/memory-output.ts";
 import { searchMemoryRecords, sortMemoryRecords } from "./core/memory-search.ts";
 import { boundSourceEntryIds, contentTooLong, isStaleProvisional, MEMORY_MAX_CONTENT_CHARS } from "./core/memory-policy.ts";
-import { appendMemoryEvent, contentHash, loadMemories, newMemoryId, withMemoryLogLock } from "./core/store.ts";
+import { appendMemoryEvent, appendMemoryEvents, contentHash, loadMemories, newMemoryId, withMemoryLogLock } from "./core/store.ts";
 import type { MemoryKind, MemoryPriority, MemoryRecord, MemoryScope, MemoryStatus } from "./types.ts";
 
 const KINDS = new Set<MemoryKind>(["fact", "preference", "constraint", "decision", "working", "derived"]);
@@ -96,13 +97,15 @@ const createUserMemory = (cwd: string, ctx: any, input: MemoryCommandInput, pin:
   if (!content) return undefined;
   if (contentTooLong(content)) throw new Error(`记忆正文超过 ${MEMORY_MAX_CONTENT_CHARS} 字符上限`);
   const recordId = newMemoryId();
+  const sessionId = sessionIdOf(ctx);
   // create(+pin) 是一个完整事务，放在同一把锁内；失败会抛出，不会假报成功。
+  // create 与 pin 合并为一次批量追加，只做一次日志校验与写盘。
   return withMemoryLogLock(cwd, (): MemoryRecord | undefined => {
-    appendMemoryEvent(cwd, {
+    const events: Parameters<typeof appendMemoryEvents>[1] = [{
       type: "create",
       recordId,
       author: "user",
-      sessionId: sessionIdOf(ctx),
+      sessionId,
       payload: {
         kind: input.kind ?? "fact",
         content,
@@ -113,27 +116,28 @@ const createUserMemory = (cwd: string, ctx: any, input: MemoryCommandInput, pin:
         sourceHash: contentHash(content),
         provenance: "user:/remember",
       },
-    });
-    if (pin) {
-      appendMemoryEvent(cwd, { type: "pin", recordId, author: "user", sessionId: sessionIdOf(ctx), payload: {} });
-    }
+    }];
+    if (pin) events.push({ type: "pin", recordId, author: "user", sessionId, payload: {} });
+    appendMemoryEvents(cwd, events);
     return loadMemories(cwd).find((record) => record.id === recordId);
   });
 };
 
 const supersedeUserMemory = (cwd: string, ctx: any, targetId: string, input: MemoryCommandInput, pin: boolean): MemoryRecord | undefined => {
   const newRecordId = newMemoryId();
+  const sessionId = sessionIdOf(ctx);
   // 读取 current + supersede/pin 是一个事务，都在同一把锁内；成功返回前根据重读的 projected record 验证已生效。
+  // supersede 与 pin 合并为一次批量追加，只做一次日志校验与写盘。
   return withMemoryLogLock(cwd, (): MemoryRecord | undefined => {
-    const current = visibleMemories(cwd, sessionIdOf(ctx)).find((record) => record.id === targetId);
+    const current = visibleMemories(cwd, sessionId).find((record) => record.id === targetId);
     if (!current || current.status === "superseded" || current.status === "resolved") return undefined;
     const content = input.content.trim() || current.content;
     if (contentTooLong(content)) throw new Error(`记忆正文超过 ${MEMORY_MAX_CONTENT_CHARS} 字符上限`);
-    appendMemoryEvent(cwd, {
+    const events: Parameters<typeof appendMemoryEvents>[1] = [{
       type: "supersede",
       recordId: targetId,
       author: "user",
-      sessionId: sessionIdOf(ctx),
+      sessionId,
       payload: {
         newRecordId,
         content,
@@ -145,10 +149,11 @@ const supersedeUserMemory = (cwd: string, ctx: any, targetId: string, input: Mem
         sourceHash: contentHash(content),
         provenance: "user:/remember",
       },
-    });
+    }];
     if (pin || current.pinned) {
-      appendMemoryEvent(cwd, { type: "pin", recordId: newRecordId, author: "user", sessionId: sessionIdOf(ctx), payload: {} });
+      events.push({ type: "pin", recordId: newRecordId, author: "user", sessionId, payload: {} });
     }
+    appendMemoryEvents(cwd, events);
     const projected = loadMemories(cwd).find((record) => record.id === newRecordId);
     if (!projected || projected.supersedes !== targetId) {
       throw new Error(`supersede 后重读未发现新记录 ${newRecordId} 生效，事务结果与预期不符`);
@@ -255,6 +260,33 @@ export const registerMemory = (pi: ExtensionAPI): void => {
         return;
       }
       notify(ctx, `pi-compact: 已 resolve 记忆 ${recordId}。`);
+    },
+  });
+
+  pi.registerCommand("pi-compact-gc", {
+    description: "清理过期或规则派生的 provisional 记忆；只追加 resolve 事件，不删除日志，也不影响用户记忆",
+    handler: async (args: string, ctx: any) => {
+      const config = loadConfig(ctx.cwd);
+      if (!config.memory.enabled) {
+        notify(ctx, "pi-compact: 记忆功能已关闭。", "warning");
+        return;
+      }
+      const raw = args.trim().toLowerCase();
+      const mode: "expired" | "derived" | undefined = raw === "" || raw === "expired" ? "expired" : raw === "derived" ? "derived" : undefined;
+      if (!mode) {
+        notify(ctx, "用法：/pi-compact-gc [expired|derived]；默认清理超期的 provisional 记忆", "warning");
+        return;
+      }
+      try {
+        const result = collectMemoryGarbage(ctx.cwd, mode, sessionIdOf(ctx));
+        if (result.resolved === 0) {
+          notify(ctx, `pi-compact: 没有需要清理的${mode === "derived" ? "规则派生" : "过期"} provisional 记忆。`);
+          return;
+        }
+        notify(ctx, `pi-compact: 已 resolve ${result.resolved} 条${mode === "derived" ? "规则派生" : "过期"} provisional 记忆（仅追加事件，日志与用户记忆未受影响）。`);
+      } catch (error) {
+        notify(ctx, `pi-compact: 清理记忆失败：${error instanceof Error ? error.message : String(error)}`, "error");
+      }
     },
   });
 

@@ -304,7 +304,7 @@ test("扩展不注册 context hook；普通历史仍只由工具召回", () => {
   }
 });
 
- test("非法 memory/history/window 配置回退到安全默认值", () => {
+ test("非法 memory/window/sessionSummary 配置回退到安全默认值，已移除字段被忽略", () => {
   const cwd = mkdtempSync(join(tmpdir(), "pi-compact-config-memory-"));
   try {
     mkdirSync(join(cwd, ".pi"));
@@ -318,9 +318,8 @@ test("扩展不注册 context hook；普通历史仍只由工具召回", () => {
     const config = loadConfig(cwd);
     assert.equal(config.memory.enabled, true);
     assert.equal(config.memory.pinnedInjection, true);
-    assert.equal(config.memory.proposalsProvisionalOnly, true);
-    assert.equal(config.history.autoRecallPrimaryOnly, true);
-    assert.equal(config.history.excludeInContext, true);
+    assert.equal((config as any).history, undefined);
+    assert.equal((config.memory as any).proposalsProvisionalOnly, undefined);
     assert.equal(config.window.manifest, true);
     assert.equal(config.sessionSummary.enabled, true);
     assert.equal(config.sessionSummary.inject, true);

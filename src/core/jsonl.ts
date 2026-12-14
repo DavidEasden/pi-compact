@@ -2,7 +2,7 @@ import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, 
 import { dirname } from "node:path";
 import { createHash } from "node:crypto";
 
-export const hashText = (text: string): string => createHash("sha256").update(text).digest("hex");
+export const hashText = (text: string | Buffer): string => createHash("sha256").update(text).digest("hex");
 
 /** 规范化对象后再哈希，避免键插入顺序破坏链式校验。 */
 export const stableHash = (value: unknown): string => hashText(JSON.stringify(stableValue(value)));
@@ -35,10 +35,11 @@ const endsWithNewline = (path: string): boolean => {
   }
 };
 
-/** 追加前若存在半行，先补换行，避免新行与损坏尾部粘连。 */
-const sealPartialLine = (path: string): void => {
-  if (!existsSync(path) || endsWithNewline(path)) return;
+/** 追加前若存在半行，先补换行，避免新行与损坏尾部粘连；返回是否补写了换行。 */
+const sealPartialLine = (path: string): boolean => {
+  if (!existsSync(path) || endsWithNewline(path)) return false;
   appendFileSync(path, "\n");
+  return true;
 };
 
 export const readJsonl = (path: string): unknown[] => {
@@ -52,7 +53,7 @@ export const readJsonl = (path: string): unknown[] => {
   return parseRows(text);
 };
 
-const parseRows = (text: string): unknown[] => {
+export const parseJsonlRows = (text: string): unknown[] => {
   const rows: unknown[] = [];
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
@@ -65,6 +66,8 @@ const parseRows = (text: string): unknown[] => {
   }
   return rows;
 };
+
+const parseRows = parseJsonlRows;
 
 /** 只读重放。文件变化时先核对旧字节的完整摘要，不依赖大小或尾行推断只追加。
  * 写入事务不能使用它。仅保留最近两份小日志的重放状态，不缓存断链或未封行的结果。 */
@@ -92,21 +95,28 @@ export const incrementalReader = <T>(replay: (rows: unknown[], previous: T | und
   };
 };
 
-export const appendJsonlBatch = (path: string, values: unknown[]): void => {
-  if (values.length === 0) return;
+export const appendJsonlBatch = (path: string, values: unknown[]): string => {
+  if (values.length === 0) return "";
   ensureDir(dirname(path));
-  sealPartialLine(path);
+  const sealed = sealPartialLine(path);
   // 单次调用可写入多条事件，但仍按固定大小分块，避免一次性构造超大字符串。
+  // 返回实际追加到文件的文本，供调用方在不重读文件的情况下更新可信前缀检查点。
+  let written = sealed ? "\n" : "";
   let buffer = "";
   for (const value of values) {
     const line = `${JSON.stringify(value)}\n`;
     if (buffer.length > 0 && buffer.length + line.length > 1024 * 1024) {
       appendFileSync(path, buffer);
+      written += buffer;
       buffer = "";
     }
     buffer += line;
   }
-  if (buffer.length > 0) appendFileSync(path, buffer);
+  if (buffer.length > 0) {
+    appendFileSync(path, buffer);
+    written += buffer;
+  }
+  return written;
 };
 
-export const appendJsonl = (path: string, value: unknown): void => appendJsonlBatch(path, [value]);
+export const appendJsonl = (path: string, value: unknown): string => appendJsonlBatch(path, [value]);

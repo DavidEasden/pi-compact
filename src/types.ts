@@ -16,15 +16,8 @@ export type MemoryEventType = "create" | "supersede" | "pin" | "unpin" | "resolv
 export interface MemorySettings {
   enabled: boolean;
   pinnedInjection: boolean;
-  /** 模型提议只能以 provisional 写入；即使为 false 也不会自动升级为 active/pinned。 */
-  proposalsProvisionalOnly: boolean;
   hintMaxChars: number;
   deriveOnCompact: boolean;
-}
-
-export interface HistorySettings {
-  autoRecallPrimaryOnly: boolean;
-  excludeInContext: boolean;
 }
 
 export interface WindowSettings {
@@ -49,7 +42,6 @@ export interface PiCompactConfig {
   recallMaxChars: number;
   debug: boolean;
   memory: MemorySettings;
-  history: HistorySettings;
   window: WindowSettings;
   sessionSummary: SessionSummarySettings;
 }
