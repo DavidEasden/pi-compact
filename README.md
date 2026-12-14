@@ -4,7 +4,7 @@
 
 A long-term memory, deterministic session-compaction, and exact-history-recall extension for [Pi](https://pi.dev/).
 
-The core of `pi-compact` is long-term memory. Compaction manages window capacity: history remains recoverable, and durable memory can be reconstructed after compactions, restarts, and context-window switches, then queried through tools on demand. The extension calls no LLM; the checkpoint carries a bounded handoff with source entry IDs, available on the first model request after compaction. A separate session-scoped summary indexes the evidence. That summary can restore context but is not a semantic conclusion. Original session entries remain the source of truth and can be re-read through the recall tool or command.
+The core of `pi-compact` is long-term memory. Compaction manages window capacity: history remains recoverable, and durable memory can be reconstructed after compactions, restarts, and context-window switches, then queried through tools on demand. The extension does not call an LLM or embedding service by default; the checkpoint carries a bounded handoff with source entry IDs, available on the first model request after compaction. A separate session-scoped summary indexes the evidence. That summary can restore context but is not a semantic conclusion. Original session entries remain the source of truth and can be re-read through the recall tool or command.
 
 ## Features
 
@@ -18,6 +18,7 @@ The core of `pi-compact` is long-term memory. Compaction manages window capacity
 - Produces a deterministic event ledger and never infers work completion or semantic conclusions. Rule-derived records extract files, commands, exit codes, and test counts, plus user sentences carrying explicit durability markers, and stay provisional with provenance. They are session-scoped and never shared across sessions.
 - History records distinguish `primary` vs `derived`: `compaction` and `branch_summary` are derived and can be filtered with `sourceClass`; thinking remains in `raw` but not in default search text.
 - Provides the `pi_compact_recall` tool with list/search/read, entry-ID lookup, keyword search, file-path and kind filters, pagination, and raw-entry replay. Long raw entries support `offset`/`rawLimit`.
+- Keyword search uses Unicode normalization, ICU segmentation, and low-weight morphological fallback across supported scripts. Optional local semantic retrieval is enabled only by the process environment variable `PI_COMPACT_EMBED_MODEL`, and is blended with keyword ranking.
 - Provides the `/pi-compact-recall` command, which displays results through the UI without triggering a model turn.
 - Provides `pi_memory_search`, `pi_memory_read`, `pi_memory_propose`, `pi_memory_update`, and `pi_compact_new_context`.
 - Automatically creates a project-level `.pi/pi-compact.json` config without overwriting existing project or global configs.
@@ -295,7 +296,7 @@ Summaries are extracted by rules from the current session's primary original rec
 
 When `ids` is given, records are selected by ID and `scope` and `limit` apply, while the keyword, `file`, `kind`, and `page` are ignored; results are returned in original session order. Without `ids`, a keyword or `file` is required unless `action` is `list` — an empty query or a `kind`-only query does not list the full history.
 
-Keyword search combines phrases, Chinese words and character pairs, single Han characters, paths, error codes and split identifiers; it does not support regular expressions or semantic search. File filtering only matches already-extracted paths and never reads files from disk. Paths mainly come from tool arguments and simple bash commands; paths inside message bodies are not necessarily indexed. The command splits arguments on whitespace and does not parse quoted paths with spaces; pass such paths via the tool's `file` field instead.
+Keyword search combines complete phrases, Unicode script-aware segmentation, adjacent Han-character pairs, and technical identifiers. It supports single Han characters, paths, error codes, camel-case splitting, and low-weight morphological fallback for Latin, Japanese, Korean, Cyrillic, Arabic, and related text; it makes no network request by default. Optional local semantic retrieval requires `PI_COMPACT_EMBED_MODEL` to be set in the process that starts Pi, for example `PI_COMPACT_EMBED_MODEL=paraphrase-multilingual:latest`, with a local service at `http://127.0.0.1:11434/api/embed`. It is used only for ordinary natural-language searches on the current branch, not for `raw`, file filters, `scope:all`, derived sources, or sensitive content. Model inputs, queries, and candidate originals are not written to disk. Vectors are cached in memory by content hash and isolated by workspace, session, and model. If the local service is unavailable or returns invalid data, search falls back to keyword ranking. The command still splits arguments on whitespace and does not parse quoted paths with spaces; pass such paths via the tool's `file` field instead.
 
 The command displays recall content through UI notifications without sending it to the model or appending session messages. The UI command supports `scope:all` for other branches; the model tool always stays on the current branch.
 
@@ -401,6 +402,8 @@ src/recall.ts            Recall tool and /pi-compact-recall command
 src/memory.ts            Memory commands and memory/new-window tools
 src/status.ts            Read-only /pi-compact-status diagnostics
 src/core/content.ts      Message text, files, thinking separation, and snippet boundaries
+src/core/language/      Unicode segmentation, language rules, and fuzzy matching
+src/core/semantic.ts    Optional local vector retrieval and process-local cache
 src/core/auto-recall.ts  Query signals and stop words
 src/core/recall-hint.ts  Branch filtering, deduplication and bounded hints
 src/core/lock.ts         Synchronous log lock, owner-token reclaim, portable start-time identity

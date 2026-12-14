@@ -37,6 +37,12 @@ time("searchRecords (1001 entries, 1.6MB toolResult)", () => searchRecords(recor
 const manager = {};
 time("同分支索引复查（含分支校验）", () => searchRecords(indexedBranch(manager, entries), "配置", { maxResults: 8 }), 10);
 
+// 每轮更换索引所有者，分别测量冷查询与热复查，避免预热掩盖长日志的词形比较开销。
+for (const query of ["配置", "parser", "words"]) {
+  time(`冷查询（含索引构建）：${query}`, () => searchRecords(indexedBranch({}, entries), query), 3);
+  time(`同分支复查：${query}`, () => searchRecords(indexedBranch(manager, entries), query), 10);
+}
+
 const appendCwd = tempCwd("pi-compact-bench-append-");
 try {
   const make = (i) => ({

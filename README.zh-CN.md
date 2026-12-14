@@ -4,7 +4,7 @@
 
 面向 [Pi](https://pi.dev/) 的长期记忆、确定性 session 压缩与精确历史召回扩展。
 
-`pi-compact` 的核心是长期记忆。压缩负责窗口容量管理：历史可恢复，长期记忆在多次压缩、重启和 context window 切换后仍可重建，并通过工具按需查询。扩展不调用 LLM；默认生成带交接包的 checkpoint，让压缩后的第一次模型请求直接获得用户要求、最近验证的摘录和来源 entry ID。会话摘要保留可搜索的证据。原始 session entries 始终是事实来源，可通过召回工具重新读取。
+`pi-compact` 的核心是长期记忆。压缩负责窗口容量管理：历史可恢复，长期记忆在多次压缩、重启和 context window 切换后仍可重建，并通过工具按需查询。扩展默认不调用 LLM 或 embedding 服务；默认生成带交接包的 checkpoint，让压缩后的第一次模型请求直接获得用户要求、最近验证的摘录和来源 entry ID。会话摘要保留可搜索的证据。原始 session entries 始终是事实来源，可通过召回工具重新读取。
 
 ## 功能
 
@@ -17,7 +17,7 @@
 - 在压缩前检查工具调用与工具结果是否完整配对；发现不安全边界时优先回退到更早的安全边界，找不到任何安全边界才取消本次接管，避免破坏上下文。
 - 生成确定性的事件 ledger，不把规则提取结果伪装成目标、决策或已完成任务。规则派生只提取文件、命令、退出码、测试计数等不需要语义推断的字段，并带 provenance。
 - 历史记录区分 primary/derived：`compaction` 与 `branch_summary` 属于 derived，可用 `sourceClass` 过滤；thinking 保留在 raw 中，不进入默认搜索文本。
-- 提供 `pi_compact_recall` 工具，支持 list/search/read、entry ID、关键词、文件路径、消息类型、分页和原始 entry 回放；长 raw 可用 `offset`/`rawLimit` 分段读取。
+- 关键词检索按文字系统做 Unicode 归一化、ICU 分词和低权重词形模糊匹配；默认不做网络请求。可选的本地语义检索只在进程环境显式设置 `PI_COMPACT_EMBED_MODEL` 时启用，并与关键词结果混合排序。
 - 提供 `/pi-compact-recall` 命令，仅通过 UI 显示召回结果，不触发模型 turn。
 - 提供 `pi_memory_search`、`pi_memory_read`、`pi_memory_propose`、`pi_memory_update` 与 `pi_compact_new_context`。
 - 自动创建项目级 `.pi/pi-compact.json` 配置，不覆盖已有项目或全局配置。
@@ -301,7 +301,7 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 
 指定 `ids` 后，按 ID 选择记录并应用 `scope` 和 `limit`，忽略关键词、`file`、`kind` 和 `page`；结果按 session 原有顺序返回。未指定 ID 时，需要关键词或 `file`（`action` 为 `list` 除外），空查询或仅指定 `kind` 不会列出全部历史。
 
-关键词搜索结合完整短语、中文分词、相邻汉字对和技术标识符，支持单字中文、路径、错误码和驼峰拆词，不支持正则表达式或语义检索；文件过滤仅匹配已提取的路径，不读取磁盘文件。路径主要来自工具参数和简单 bash 命令，消息正文中的路径不一定被索引。命令按空白拆分参数，不支持带空格路径的引号解析；这类路径可通过工具的 `file` 字段传入。
+关键词搜索结合完整短语、Unicode 文字系统分词、相邻汉字对和技术标识符，支持单字中文、路径、错误码、驼峰拆词，以及低权重的拉丁、日语、韩语、俄语、阿拉伯语等词形回退；默认不调用外部服务。可选的本地语义检索需要在启动 Pi 的进程中设置 `PI_COMPACT_EMBED_MODEL`，例如 `PI_COMPACT_EMBED_MODEL=paraphrase-multilingual:latest`，并要求本机提供 `http://127.0.0.1:11434/api/embed`。它只参与普通的当前分支自然语言搜索，不用于 `raw`、文件过滤、`scope:all`、派生来源或敏感内容；模型、查询和候选原文不会写入磁盘。向量按内容哈希在当前进程内缓存，并按工作区、session 和模型隔离；本地服务不可用、响应无效或查询不符合条件时自动回退关键词检索。
 
 命令仅通过 UI 通知显示召回内容，不发送给模型，也不新增 session 消息。UI 命令可使用 `scope:all` 查看其他 branch；模型工具始终限定为当前 branch。
 
@@ -407,6 +407,8 @@ src/recall.ts            召回工具与 /pi-compact-recall 命令
 src/memory.ts            记忆命令与记忆/新窗口工具
 src/status.ts            只读 /pi-compact-status 诊断
 src/core/content.ts      消息文本、文件、thinking 分离和片段边界
+src/core/language/      Unicode 分词、语言规则和模糊匹配
+src/core/semantic.ts    可选的本地向量检索与进程内缓存
 src/core/auto-recall.ts  自动召回查询信号与停用词
 src/core/recall-hint.ts  当前分支过滤、去重及有界提示
 src/core/lock.ts         同步日志锁、owner-token 回收、跨平台启动时间身份

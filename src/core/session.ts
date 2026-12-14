@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { HISTORY_TOOL } from "./handoff.ts";
-import { normalizeText } from "./language/text.ts";
+import { normalizeText, normalizeWords } from "./language/text.ts";
 import { weakMatcher } from "./language/fuzzy.ts";
 import { runtimeStats } from "./runtime-stats.ts";
 import type { HistoryRecord, MessageLike, SearchHit, SessionEntryLike, SourceClass } from "../types.ts";
@@ -155,8 +155,8 @@ export const indexedBranch = (manager: object, entries: SessionEntryLike[]): His
   return index.records;
 };
 
-const searchText = (record: HistoryRecord) => `${record.text}\n${record.files.join(" ")}`;
-const postings = (records: HistoryRecord[], terms: string[]) => {
+const searchText = (record: HistoryRecord) => record.files.length ? `${record.text}\n${record.files.join(" ")}` : record.text;
+const postings = (records: HistoryRecord[], terms: string[], normalize: typeof normalizeText) => {
   const index = byCorpus.get(records);
   // 大历史退回逐条匹配，限制常驻命中集合；不缓存正文副本。
   if (!index || records.length > 20000 || terms.length > 24) return undefined;
@@ -169,7 +169,7 @@ const postings = (records: HistoryRecord[], terms: string[]) => {
   });
   const start = Math.min(records.length, ...pending.map(({ row }) => row.length));
   for (let i = start; i < records.length; i++) {
-    const text = normalizeText(searchText(records[i]));
+    const text = normalize(searchText(records[i]));
     for (const { term, row } of pending) {
       if (i >= row.length && text.includes(term)) row.ids.add(records[i].entryId);
     }
@@ -220,7 +220,9 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
     ? [...new Set(options.terms.map(normalizeText).filter((term) => term.length > 0))]
     : queryTerms(query);
   if (terms.length === 0 && !options.file) return [];
-  const index = postings(records, terms);
+  // 单词不含空格时，合并空白不会改变任何命中。
+  const normalize = terms.some((term) => term.includes(" ")) ? normalizeText : normalizeWords;
+  const index = postings(records, terms, normalize);
   const phrase = options.terms ? "" : normalizeText(query);
   const weak = options.terms ? undefined : weakMatcher(query);
   // 仅记住当前分支最近四次自然语言查询的命中词或空串；不缓存正文。
@@ -242,7 +244,7 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   const documentFrequency = new Map<string, number>();
   const matchedByRecord = new Map<string, string[]>();
   for (const record of candidates) {
-    const lower = index ? "" : normalizeText(searchText(record));
+    const lower = index ? "" : normalize(searchText(record));
     const matched = terms.filter((term) => index ? index.get(term)!.ids.has(record.entryId) : lower.includes(term));
     matchedByRecord.set(record.entryId, matched);
     for (const term of matched) documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1);
@@ -256,7 +258,7 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
     const matched = matchedByRecord.get(record.entryId) ?? [];
     if (terms.length > 0 && matched.length === 0) {
       if (!weak) return;
-      const focus = matches.get(record) ?? weak(normalizeText(record.text)) ?? "";
+      const focus = matches.get(record) ?? weak(normalizeWords(record.text)) ?? "";
       matches.set(record, focus);
       if (focus) hits.push({ ...record, score: record.sourceClass === "derived" ? 0.01 : 0.05, snippet: "", focus });
       return;

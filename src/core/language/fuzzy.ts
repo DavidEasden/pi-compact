@@ -30,27 +30,42 @@ export const weakMatcher = (query: string): WeakMatch | undefined => {
     return [{ word, width, parts: grams(word, width), east, latin, arabic }];
   });
   if (!specs.length) return;
+  // 缓存只活到本次查询结束；重复日志行不再逐词做 Unicode 分解与 N-gram 比较。
+  const scores = new Map<string, number>();
+  const scoreWord = (raw: string) => {
+    if (/[\p{N}_]/u.test(raw)) return 0;
+    const other = fold(raw);
+    let best = 0;
+    for (const { word, width, parts, east } of specs) {
+      if (word === other) return 2;
+      if (other.slice(0, 2) !== word.slice(0, 2) || Math.abs(other.length - word.length) > 3) continue;
+      const adjacent = grams(other, width);
+      let common = 0;
+      for (const token of adjacent) if (parts.has(token)) common++;
+      const similarity = 2 * common / (parts.size + adjacent.size);
+      if (common >= (east ? 1 : 3) && similarity >= (east ? 0.5 : 0.7)) best = Math.max(best, similarity);
+    }
+    return best;
+  };
   return (text) => {
     let best: string | undefined;
     let score = 0;
     // 先按共同前缀过滤；无候选的大日志不分词。
     if (!specs.some(({ word, latin, arabic }) => text.includes(word.slice(0, 2))
       || (latin && /[\u00c0-\u024f]/u.test(text)) || (arabic && /[\u064b-\u0652\u0670]/u.test(text)))) return;
-    for (const [raw] of text.matchAll(/[\p{L}\p{M}\p{N}_]+/gu)) {
-      if (raw.length < 2 || raw.length > 48 || /[\p{N}_]/u.test(raw)) continue;
-      for (const { word, width, parts, east } of specs) {
-        if (Math.abs(raw.length - word.length) > 4 && !/\p{M}/u.test(raw)) continue;
-        const other = fold(raw);
-        if (word === other) return raw;
-        if (other.slice(0, 2) !== word.slice(0, 2) || Math.abs(other.length - word.length) > 3) continue;
-        const adjacent = grams(other, width);
-        let common = 0;
-        for (const token of adjacent) if (parts.has(token)) common++;
-        const similarity = 2 * common / (parts.size + adjacent.size);
-        if (common >= (east ? 1 : 3) && similarity >= (east ? 0.5 : 0.7) && similarity > score) {
-          best = raw;
-          score = similarity;
-        }
+    const words = /[\p{L}\p{M}\p{N}_]+/gu;
+    for (let match; (match = words.exec(text));) {
+      const raw = match[0];
+      if (raw.length < 2 || raw.length > 48) continue;
+      let value = scores.get(raw);
+      if (value === undefined) {
+        value = scoreWord(raw);
+        if (scores.size < 512) scores.set(raw, value);
+      }
+      if (value === 2) return raw;
+      if (value > score) {
+        best = raw;
+        score = value;
       }
     }
     return best;

@@ -7,7 +7,7 @@ import { estimateTokensFromText, matchSnippet, queryTerms } from "../src/core/co
 import { deriveFacts } from "../src/core/derive.ts";
 import { checkpointHandoff, renderLedger } from "../src/core/ledger.ts";
 import { recallHint } from "../src/core/recall-hint.ts";
-import { buildHandoff } from "../src/core/handoff.ts";
+import { buildHandoff, rankedEvidence } from "../src/core/handoff.ts";
 import { formatMemorySearch } from "../src/core/memory-output.ts";
 import { searchMemoryRecords } from "../src/core/memory-search.ts";
 import { hashRecords, indexedBranch, recordsFromEntries, searchRecords } from "../src/core/session.ts";
@@ -103,6 +103,42 @@ test("规范化命中映射回原始片段，不改动来源和哈希", () => {
   assert.ok(matchSnippet("Ａ".repeat(600) + "ＡＢＣＤＥＦ", ["abcdef"], 32).includes("ＡＢＣＤＥＦ"));
   assert.equal(hashRecords(records), hash);
   assert.equal(records[0].text, content);
+});
+
+test("单词与短语交替查询，冷、热索引均命中日志末尾，换分支不复用旧词形", () => {
+  const owner = {};
+  const prefix = "parseConfig path ".repeat(9000);
+  const content = prefix + "\nＬＯＣＡＬ \t\n　index";
+  const branch = [user("old", prefix), user("hit", content)];
+  const check = (rows: ReturnType<typeof recordsFromEntries>) => {
+    assert.equal(searchRecords(rows, "local")[0]?.entryId, "hit");
+    const phrase = searchRecords(rows, "local index", { terms: ["local index"] });
+    assert.equal(phrase[0]?.entryId, "hit");
+    assert.ok(phrase[0].snippet.includes("ＬＯＣＡＬ"));
+    const weak = searchRecords(rows, "indexes");
+    assert.deepEqual(weak.map((hit) => hit.entryId), ["hit"]);
+    assert.ok(weak[0].snippet.includes("index"));
+  };
+  check(recordsFromEntries(branch));
+  check(indexedBranch(owner, branch));
+  check(indexedBranch(owner, branch));
+  const added = indexedBranch(owner, [...branch, user("new", "new index")]);
+  assert.deepEqual(searchRecords(added, "indexes").map((hit) => hit.entryId), ["new", "hit"]);
+  const sibling = indexedBranch(owner, [branch[0], user("hit", "another task")]);
+  assert.deepEqual(searchRecords(sibling, "indexes"), []);
+  assert.deepEqual(searchRecords(sibling, "local index"), []);
+});
+
+test("分类缓存只复用同一摘录，不覆盖旧版重放规则", () => {
+  const rows = recordsFromEntries([user("first", "v1"), user("edit", "Decidimos usar SQLite."), user("last", "下一步")]);
+  const { evidence } = buildHandoff(rows, [], 80);
+  const slot = (version: 4 | 5) => rankedEvidence(evidence, version).find(({ item }) => item.entryId === "edit")?.slot;
+  assert.equal(slot(5), "decision");
+  assert.equal(slot(4), "recent");
+  evidence[1].excerpt = "No uses SQLite.";
+  assert.equal(slot(5), "constraint");
+  evidence[1].excerpt = "Continúa";
+  assert.equal(slot(5), "recent");
 });
 
 test("模糊命中排在精确命中后面，不用于自动提示或错误码", () => {

@@ -113,6 +113,7 @@ const userFragments = (text: string, limit: number): string | undefined => {
 };
 
 export const evidenceExcerpt = (text: string, limit: number, kind: SessionEvidenceKind, verification?: boolean): string => {
+  if (text.length <= limit) return text;
   if (kind === "user") {
     const fragments = userFragments(text, limit);
     if (fragments) return fragments;
@@ -226,6 +227,17 @@ const sampleUsers = (chronological: SessionEvidence[], quota: number): SessionEv
   return picked;
 };
 
+// 同一条证据可参与窗口取舍、交接包和补充摘要；只复用与当前原文完全一致的分类。
+const intentCache = new WeakMap<SessionEvidence, { excerpt: string; constraint: boolean; decision: boolean; control: boolean }>();
+const userIntent = (item: SessionEvidence) => {
+  const { excerpt } = item;
+  const cached = intentCache.get(item);
+  if (cached?.excerpt === excerpt) return cached;
+  const intent = { excerpt, constraint: constraint.test(excerpt), decision: isDecision(excerpt), control: controlOnly.test(excerpt) };
+  intentCache.set(item, intent);
+  return intent;
+};
+
 /** 旧日志必须按原规则重放。新交接包为未知语言的原文预留约五分之一的位置。 */
 export const rankedEvidence = (items: SessionEvidence[], version: 3 | 4 | 5 = 5, limit = 80): { item: SessionEvidence; slot: Slot }[] => {
   const ranked = new Map<string, { item: SessionEvidence; slot: Slot }>();
@@ -234,16 +246,16 @@ export const rankedEvidence = (items: SessionEvidence[], version: 3 | 4 | 5 = 5,
   };
   const recent = [...items].reverse();
   const users = recent.filter((item) => item.kind === "user");
-  const constraintPattern = version === 5 ? constraint : LEGACY_CONSTRAINT;
-  const control = version === 5 ? controlOnly : LEGACY_CONTROL;
-  const confirmed = (item: SessionEvidence) => version === 5 ? isDecision(item.excerpt) : LEGACY_DECISION.test(item.excerpt);
-  const constraints = users.filter((item) => constraintPattern.test(item.excerpt));
+  const constrained = (item: SessionEvidence) => version === 5 ? userIntent(item).constraint : LEGACY_CONSTRAINT.test(item.excerpt);
+  const confirmed = (item: SessionEvidence) => version === 5 ? userIntent(item).decision : LEGACY_DECISION.test(item.excerpt);
+  const substantive = (item: SessionEvidence) => !(version === 5 ? userIntent(item).control : LEGACY_CONTROL.test(item.excerpt));
+  const constraints = users.filter(constrained);
   add(users.at(-1), "initialRequest");
   add(constraints[0], "constraint");
   const checkIndex = recent.findIndex((item) => item.isCheck);
   if (checkIndex >= 0) add(recent[checkIndex], "observation");
   const decision = users.find((item) => confirmed(item) && !/[?？]/.test(item.excerpt));
-  const request = users.find((item) => !control.test(item.excerpt));
+  const request = users.find(substantive);
   add(request, request === decision ? "decision" : "request");
   add(decision, "decision");
   // 单独保留最近验证之后的操作错误；重试成功时旧失败可以让位。
@@ -254,15 +266,15 @@ export const rankedEvidence = (items: SessionEvidence[], version: 3 | 4 | 5 = 5,
   add(recent.find((item) => item.files.length), "file");
   if (version !== 3) {
     // 先保护核心槽，再按类别轮转；缺失类别自动把空间让给其他证据。
-    const explicit = users.filter((item) => constraintPattern.test(item.excerpt) || confirmed(item));
-    const tasks = users.filter((item) => !control.test(item.excerpt));
+    const explicit = users.filter((item) => constrained(item) || confirmed(item));
+    const tasks = users.filter(substantive);
     const operations = recent.filter((item) => item.isCheck || item.isError || item.exitCode !== undefined);
     const files = recent.filter((item) => item.files.length && item.excerpt !== "[read]" && item.excerpt !== "read");
     const sampled = version === 5
-      ? sampleUsers(tasks.filter((item) => !ranked.has(item.entryId) && !constraintPattern.test(item.excerpt) && !confirmed(item)).reverse(), Math.ceil(limit / 5))
+      ? sampleUsers(tasks.filter((item) => !ranked.has(item.entryId) && !constrained(item) && !confirmed(item)).reverse(), Math.ceil(limit / 5))
       : [];
     for (let i = 0; i < recent.length; i++) {
-      for (const item of explicit.slice(i * 2, i * 2 + 2)) add(item, constraintPattern.test(item.excerpt) ? "constraint" : "decision");
+      for (const item of explicit.slice(i * 2, i * 2 + 2)) add(item, constrained(item) ? "constraint" : "decision");
       add(sampled[i], "userEvidence");
       add(tasks[i], "recent");
       add(operations[i], "recent");

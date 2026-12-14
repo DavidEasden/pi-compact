@@ -1,5 +1,8 @@
 /** 检索副本才做兼容归一化；原文、证据及审计哈希不经过这里。 */
-export const normalizeText = (text: string): string => text.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+export const normalizeWords = (text: string): string => text.normalize("NFKC").toLowerCase();
+
+// 对孤立的普通空格不做替换，避免为大日志中的每个单词分配新片段。
+export const normalizeText = (text: string): string => normalizeWords(text).trim().replace(/ \s+|[^\S ]\s*/g, " ");
 
 const segmenters = new Map<string, Intl.Segmenter>();
 const localeOf = (text: string) => {
