@@ -95,12 +95,14 @@ export const messageKinds = (message: MessageLike): string[] => {
 /** Pi estimateTokens 启发式：字符数 / 4 向上取整。这不是 provider usage。 */
 export const estimateTokensFromChars = (charCount: number): number => Math.ceil(Math.max(0, charCount) / 4);
 
-const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/gu;
+const DENSE_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}\p{Script=Devanagari}]/gu;
+const MEDIUM_CHAR = /[\p{Script=Arabic}\p{Script=Cyrillic}\p{Script=Hebrew}\p{Script=Greek}]/gu;
 
-/** 混合文本的轻量 token 估算：CJK 约 1 字符/token，其余约 4 字符/token；不是 provider usage。 */
+/** 仅用于本地预算的保守近似，按文字系统估算，不代替 provider usage。 */
 export const estimateTokensFromText = (text: string): number => {
-  const cjkCount = (text.match(CJK_CHAR) ?? []).length;
-  return Math.ceil(cjkCount + (text.length - cjkCount) / 4);
+  const dense = (text.match(DENSE_CHAR) ?? []).length;
+  const medium = (text.match(MEDIUM_CHAR) ?? []).length;
+  return Math.ceil((text.length + 3 * dense + medium) / 4);
 };
 
 export const clip = (text: string, maxChars: number): string => {

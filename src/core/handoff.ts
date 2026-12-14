@@ -1,4 +1,5 @@
 import type { HistoryRecord } from "../types.ts";
+import { constraint, controlOnly, decision as decisionPattern, isDecision } from "./language/intent.ts";
 
 export type SessionEvidenceKind = "user" | "assistant" | "command" | "result" | "custom";
 
@@ -57,9 +58,10 @@ export const isHandoffManifest = (value: unknown): value is HandoffManifest => {
     && manifest.items.every((item) => item && SLOTS.includes(item.slot) && isEvidenceFields(item));
 };
 
-const CONSTRAINT = /更正|纠正|改为|改成|只(?:能|改|修改|使用|允许|保留|做|检查)|仅|不要|不得|禁止|必须|保留|不能|\b(?:instead|correction|only|must|keep|preserve|never|do not|don't)\b/i;
-const DECISION = /(?:决定|确定|确认)(?:采用|使用|保留|继续|选用)|就用|\b(?:decided|we will use|let['’]s use|go with)\b/i;
-const CONTINUE_ONLY = /^(?:请?继续(?:任务)?|接着做|好(?:的)?|continue|go on|ok(?:ay)?)[。.!！\s]*$/i;
+// 仅用于重放 v3、v4 增量。不能随新语言包一起变化。
+const LEGACY_CONSTRAINT = /更正|纠正|改为|改成|只(?:能|改|修改|使用|允许|保留|做|检查)|仅|不要|不得|禁止|必须|保留|不能|\b(?:instead|correction|only|must|keep|preserve|never|do not|don't)\b/i;
+const LEGACY_DECISION = /(?:决定|确定|确认)(?:采用|使用|保留|继续|选用)|就用|\b(?:decided|we will use|let['’]s use|go with)\b/i;
+const LEGACY_CONTROL = /^(?:请?继续(?:任务)?|接着做|好(?:的)?|continue|go on|ok(?:ay)?)[。.!！\s]*$/i;
 const CHECK_COMMAND = /(?:^|[\s/:_-])(?:test(?:s)?|build|check|typecheck|lint|pytest|vitest|jest|tsc)(?=$|[\s/:.-])/i;
 const DIAGNOSTIC = /\b(?:FAIL(?:ED)?\s+(?!0\b)|not ok\s+\d|error [A-Z]+\d+|(?:AssertionError|TypeError|SyntaxError|Error):)|(?:测试|构建|编译)失败/i;
 const CHECK_OUTPUT = /\b\d+ (?:passed|failed|failing|passing)\b|^(?:#|ℹ) (?:tests|pass|fail) \d+/im;
@@ -83,7 +85,7 @@ const excerptOf = (text: string, limit: number, focus?: RegExp): string => {
 /** 为长用户输入中的多个更正、限制和决定留出独立片段，不拼造原文中没有的句子。 */
 const userFragments = (text: string, limit: number): string | undefined => {
   if (text.length <= limit || limit < 90) return undefined;
-  const pattern = new RegExp(CONSTRAINT.source + "|" + DECISION.source, "gi");
+  const pattern = new RegExp(constraint.source + "|" + decisionPattern.source, "giu");
   const anchors: number[] = [];
   for (const match of text.matchAll(pattern)) {
     if (!anchors.length || match.index - anchors.at(-1)! >= 32) anchors.push(match.index);
@@ -115,7 +117,7 @@ export const evidenceExcerpt = (text: string, limit: number, kind: SessionEviden
     const fragments = userFragments(text, limit);
     if (fragments) return fragments;
   }
-  const focus = kind === "user" ? (CONSTRAINT.test(text) ? CONSTRAINT : DECISION) : verification ? DIAGNOSTIC : undefined;
+  const focus = kind === "user" ? (constraint.test(text) ? constraint : decisionPattern) : verification ? DIAGNOSTIC : undefined;
   return excerptOf(text, limit, focus);
 };
 
@@ -232,13 +234,16 @@ export const rankedEvidence = (items: SessionEvidence[], version: 3 | 4 | 5 = 5,
   };
   const recent = [...items].reverse();
   const users = recent.filter((item) => item.kind === "user");
-  const constraints = users.filter((item) => CONSTRAINT.test(item.excerpt));
+  const constraintPattern = version === 5 ? constraint : LEGACY_CONSTRAINT;
+  const control = version === 5 ? controlOnly : LEGACY_CONTROL;
+  const confirmed = (item: SessionEvidence) => version === 5 ? isDecision(item.excerpt) : LEGACY_DECISION.test(item.excerpt);
+  const constraints = users.filter((item) => constraintPattern.test(item.excerpt));
   add(users.at(-1), "initialRequest");
   add(constraints[0], "constraint");
   const checkIndex = recent.findIndex((item) => item.isCheck);
   if (checkIndex >= 0) add(recent[checkIndex], "observation");
-  const decision = users.find((item) => DECISION.test(item.excerpt) && !/[?？]/.test(item.excerpt));
-  const request = users.find((item) => !CONTINUE_ONLY.test(item.excerpt));
+  const decision = users.find((item) => confirmed(item) && !/[?？]/.test(item.excerpt));
+  const request = users.find((item) => !control.test(item.excerpt));
   add(request, request === decision ? "decision" : "request");
   add(decision, "decision");
   // 单独保留最近验证之后的操作错误；重试成功时旧失败可以让位。
@@ -249,15 +254,15 @@ export const rankedEvidence = (items: SessionEvidence[], version: 3 | 4 | 5 = 5,
   add(recent.find((item) => item.files.length), "file");
   if (version !== 3) {
     // 先保护核心槽，再按类别轮转；缺失类别自动把空间让给其他证据。
-    const explicit = users.filter((item) => CONSTRAINT.test(item.excerpt) || DECISION.test(item.excerpt));
-    const tasks = users.filter((item) => !CONTINUE_ONLY.test(item.excerpt));
+    const explicit = users.filter((item) => constraintPattern.test(item.excerpt) || confirmed(item));
+    const tasks = users.filter((item) => !control.test(item.excerpt));
     const operations = recent.filter((item) => item.isCheck || item.isError || item.exitCode !== undefined);
     const files = recent.filter((item) => item.files.length && item.excerpt !== "[read]" && item.excerpt !== "read");
     const sampled = version === 5
-      ? sampleUsers(tasks.filter((item) => !ranked.has(item.entryId) && !CONSTRAINT.test(item.excerpt) && !DECISION.test(item.excerpt)).reverse(), Math.ceil(limit / 5))
+      ? sampleUsers(tasks.filter((item) => !ranked.has(item.entryId) && !constraintPattern.test(item.excerpt) && !confirmed(item)).reverse(), Math.ceil(limit / 5))
       : [];
     for (let i = 0; i < recent.length; i++) {
-      for (const item of explicit.slice(i * 2, i * 2 + 2)) add(item, CONSTRAINT.test(item.excerpt) ? "constraint" : "decision");
+      for (const item of explicit.slice(i * 2, i * 2 + 2)) add(item, constraintPattern.test(item.excerpt) ? "constraint" : "decision");
       add(sampled[i], "userEvidence");
       add(tasks[i], "recent");
       add(operations[i], "recent");

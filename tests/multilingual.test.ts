@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchSnippet, queryTerms } from "../src/core/content.ts";
+import { samples } from "../scripts/language-samples.ts";
+import { DEFAULT_CONFIG } from "../src/config.ts";
+import { analyzeAutoRecallQuery } from "../src/core/auto-recall.ts";
+import { estimateTokensFromText, matchSnippet, queryTerms } from "../src/core/content.ts";
+import { deriveFacts } from "../src/core/derive.ts";
+import { checkpointHandoff, renderLedger } from "../src/core/ledger.ts";
+import { recallHint } from "../src/core/recall-hint.ts";
 import { buildHandoff } from "../src/core/handoff.ts";
 import { formatMemorySearch } from "../src/core/memory-output.ts";
 import { searchMemoryRecords } from "../src/core/memory-search.ts";
@@ -12,6 +18,64 @@ const user = (id: string, content: string) => ({ id, type: "message", message: {
 const memory = (content: string, id = "source"): MemoryRecord => ({
   id, kind: "fact", content, status: "active", author: "user", scope: "workspace", priority: "normal",
   createdAt: "2026-01-01", updatedAt: "2026-01-01", version: 1, pinned: false, sourceHash: "h", sourceEntryIds: [],
+});
+
+const hints = (history: ReturnType<typeof user>[]) => {
+  const checkpoint = { type: "compaction", id: "cp", firstKeptEntryId: "tail", summary: "{}",
+    details: { compactor: "pi-compact", sourceEntryIds: history.map((row) => row.id) } };
+  const branch = [...history, user("tail", "…"), checkpoint];
+  const manager = {};
+  return (prompt: string, context = "") => recallHint({
+    config: { ...DEFAULT_CONFIG, autoRecallMode: "full" }, branch, manager, checkpoint, prompt, context,
+  });
+};
+
+test("十语交接、已展示去重和历史意图；疑问、低信息续写不当成决定", () => {
+  const noise = Array.from({ length: 90 }, (_, i) => user("n" + i, "build " + i));
+  for (const [lang, limit, choice, term, prompt, control] of samples) {
+    const rows = [user("goal", "v1"), user("c", limit), user("d", choice), user("q", choice + "?")];
+    const prior = buildHandoff(recordsFromEntries(rows), [], 80);
+    const next = recordsFromEntries([...noise, user("end", control)]);
+    const { evidence } = buildHandoff(next, prior.evidence, 80);
+    const items = checkpointHandoff(renderLedger(next, "manual", "tail", 12000, { evidence }).text)!.items;
+    assert.equal(items.find((row) => row.entryId === "c")?.slot, "constraint", lang);
+    assert.equal(items.find((row) => row.entryId === "d")?.slot, "decision", lang);
+    assert.notEqual(items.find((row) => row.entryId === "q")?.slot, "decision", lang);
+    assert.ok(searchRecords(recordsFromEntries([...rows, ...noise]), term, { maxResults: 5 }).some((row) => row.entryId === "d"), lang);
+    const hint = hints(rows);
+    assert.deepEqual(hint(prompt)?.details.sourceEntryIds, ["d"], lang);
+    assert.equal(hint(prompt, JSON.stringify({ entryId: "d", excerpt: choice })), undefined, lang);
+    assert.equal(hint(control), undefined, lang);
+    assert.equal(analyzeAutoRecallQuery(control).eligible, false, lang);
+    assert.equal(analyzeAutoRecallQuery(control.normalize("NFKC")).eligible, false, lang);
+  }
+});
+
+test("跨语询问可找明确决定，否定、隐私标记、全角技术词与提示预算", () => {
+  const ask = hints([user("no", "We have not decided."), user("yes", "决定采用本地索引。")]);
+  assert.deepEqual(ask("Use the previous decision.")?.details.sourceEntryIds, ["yes"]);
+  for (const marker of ["密码", "password", "パスワード", "비밀번호", "contraseña", "mot de passe", "Passwort", "пароль", "كلمة المرور", "รหัสผ่าน"]) {
+    const row = user("p", "En este proyecto decidimos usar TS2345 " + marker + " ejemplo");
+    const result = hints([row])("ＴＳ２３４５");
+    assert.deepEqual(result?.details.sourceEntryIds, ["p"], marker);
+    assert.doesNotMatch(result!.content, /ejemplo/);
+    assert.equal(deriveFacts(recordsFromEntries([row]), "h", "s").length, 0);
+  }
+  const large = hints(Array.from({ length: 5 }, (_, i) => user("u" + i, "TS2345 " + "ภาษาไทย".repeat(40) + i)))("TS2345")!;
+  assert.ok(large.details.estimatedTokens <= 1000 && large.content.length <= DEFAULT_CONFIG.autoRecallMaxChars);
+  assert.equal(large.details.estimatedTokens, estimateTokensFromText(large.content));
+  assert.ok(estimateTokensFromText("ภาษาไทย") > 2 && estimateTokensFromText("индекс") > 2 && estimateTokensFromText("فهرس") > 1);
+});
+
+test("明确且持续的多语言候选限于当前会话，不提升为权威记忆", () => {
+  const rows = recordsFromEntries([
+    user("p", "En este proyecto prefiero TypeScript."), user("c", "In diesem Projekt niemals hochladen."),
+    user("d", "В этом проекте мы решили использовать SQLite."), user("temp", "Prefiero SQLite."),
+    user("q", "En este proyecto decidimos usar SQLite?"),
+  ]);
+  const drafts = deriveFacts(rows, "h", "s").map((d) => d.payload);
+  assert.deepEqual(drafts.map((d) => d.kind), ["preference", "constraint", "decision"]);
+  assert.ok(drafts.every((d) => d.scope === "session" && d.status === "provisional"));
 });
 
 test("三类检索对等价文本、连写、助词和变格采用相同回退", () => {

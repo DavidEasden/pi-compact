@@ -4,11 +4,10 @@ import { estimateTokensFromText, snippetAround } from "./content.ts";
 import { encodeHistoryData } from "./handoff.ts";
 import { indexedBranch, searchRecords } from "./session.ts";
 
+import { decision, decisionTopic, historyIntent, isDecision, isSensitive } from "./language/intent.ts";
+import { normalizeText } from "./language/text.ts";
+
 const AUTO_TYPE = "pi-compact-auto-recall";
-const HISTORY_INTENT = /之前|原来|上次|刚才|当时|先前|历史|此前|前面|前文|回顾|回查|\b(?:previous|earlier|last time|recall|before)\b/i;
-const DECISION_INTENT = /方案|决定|约定|决策|选择|decision|approach/i;
-const DECISION = /决定采用|确定使用|确认采用|就用|决定使用|选用|\b(?:decided|go with|let['’]s use)\b/i;
-const PRIVATE = /(?:password|secret|credential|api[_ -]?key|access[_ -]?token|bearer\s|密码|密钥|口令)/i;
 
 interface Hint {
   entryId: string;
@@ -32,7 +31,7 @@ const visibleEvidence = (checkpoint: unknown, context: string): Map<string, stri
         if (typeof item?.entryId !== "string") continue;
         const files = Array.isArray(item.files) ? item.files : [];
         const body = [item.excerpt, item.command, ...files].filter((part) => typeof part === "string").join("\n");
-        shown.set(item.entryId, (shown.get(item.entryId) ?? "") + "\n" + body.toLocaleLowerCase());
+        shown.set(item.entryId, (shown.get(item.entryId) ?? "") + "\n" + normalizeText(body));
       }
     } catch { /* 旧版文本指针没有可核实的已展示片段。 */ }
   }
@@ -55,8 +54,9 @@ export const recallHint = ({ manager, branch, checkpoint, config, prompt, contex
     || !prompt.trim() || prompt.length > 2048) return;
   const analysis = analyzeAutoRecallQuery(prompt);
   const strong = analysis.signals.some((s) => s !== "multi-term" && s !== "cjk-topic");
-  const intent = HISTORY_INTENT.test(prompt);
-  const decisions = !strong && intent && DECISION_INTENT.test(prompt);
+  const normalized = normalizeText(prompt);
+  const intent = historyIntent.test(normalized);
+  const decisions = !strong && intent && decisionTopic.test(normalized);
   if (!decisions && (!analysis.eligible || (!strong && !intent))) return;
 
   const cut = branch.findIndex((entry) => entry.id === checkpoint.firstKeptEntryId);
@@ -95,7 +95,7 @@ export const recallHint = ({ manager, branch, checkpoint, config, prompt, contex
       && !(message.toolCallId && editedCalls.has(message.toolCallId));
   };
   const candidates = decisions
-    ? corpus.filter((row) => canUse(row) && row.kinds.includes("user") && DECISION.test(row.text) && !/[?？]/.test(row.text)).reverse()
+    ? corpus.filter((row) => canUse(row) && row.kinds.includes("user") && isDecision(row.text)).reverse()
     : searchRecords(corpus, prompt, { terms, sourceClass: "primary", maxResults: 30, accept: canUse });
   const shown = visibleEvidence(checkpoint.summary, context);
   const items: Hint[] = [];
@@ -105,18 +105,18 @@ export const recallHint = ({ manager, branch, checkpoint, config, prompt, contex
   let content = "";
   let tokens = 0;
   for (const row of candidates) {
-    const text = (row.text + "\n" + row.files.join(" ")).toLocaleLowerCase();
+    const text = normalizeText(row.text + "\n" + row.files.join(" "));
     const matched = decisions ? ["历史决定"] : terms.filter((term) => text.includes(term));
     if (!decisions && matched.length < (strong ? 1 : 2)) continue;
     const visible = shown.get(row.entryId);
-    if (visible && (decisions ? DECISION.test(visible) : matched.every((term) => visible.includes(term)))) continue;
+    if (visible && (decisions ? decision.test(visible) : matched.every((term) => visible.includes(term)))) continue;
     const hint: Hint = { entryId: row.entryId, kind: row.kinds.at(-1)!, matched: matched.slice(0, 3) };
     const message = row.message!;
     if (typeof message.isError === "boolean") hint.isError = message.isError;
     if (Number.isSafeInteger(message.exitCode)) hint.exitCode = message.exitCode;
     // 兼容旧 full 配置但不恢复全文注入。绝不自动回填工具正文、参数、助手输出或思考。
-    if (config.autoRecallMode === "full" && message.role === "user" && !PRIVATE.test(row.text)) {
-      const term = decisions ? DECISION.exec(row.text)?.[0] : matched[0];
+    if (config.autoRecallMode === "full" && message.role === "user" && !isSensitive(row.text)) {
+      const term = decisions ? decision.exec(row.text)?.[0] : matched[0];
       hint.excerpt = snippetAround(row.text, term ?? "", 240);
     }
     items.push(hint);

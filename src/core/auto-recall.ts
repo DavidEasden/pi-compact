@@ -3,6 +3,9 @@
  * 不使用 LLM、embedding 或网络。手动 pi_compact_recall 不走此门控。
  */
 
+import { controlOnly, stopTokens } from "./language/intent.ts";
+import { wordSegments } from "./language/text.ts";
+
 export type AutoRecallSignal = "path" | "error-code" | "identifier" | "command" | "multi-term" | "cjk-topic";
 
 export interface AutoRecallAnalysis {
@@ -388,16 +391,13 @@ const isCjkToken = (token: string): boolean => /^[\p{Script=Han}]+$/u.test(token
 /** 规范化：兼容全角、折叠空白、去掉首尾标点，便于整句停用短语匹配。 */
 export const normalizeAutoRecallQuery = (query: string): string => query
   .normalize("NFKC")
-  .replace(/[^\p{L}\p{N}_.\-/\\ ]+/gu, " ")
+  .replace(/[^\p{L}\p{M}\p{N}_.\-/\\ ]+/gu, " ")
   .replace(/\s+/g, " ")
   .trim()
-  .toLocaleLowerCase();
+  .toLowerCase();
 
-const rawTokens = (text: string): string[] => {
-  const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("zh", { granularity: "word" }) : undefined;
-  const chunks = segmenter ? [...segmenter.segment(text)].map((item) => item.segment) : text.split(/\s+/);
-  return [...new Set(chunks.flatMap((chunk) => chunk.split(/[^\p{L}\p{N}_.\-/]+/u).filter((token) => token.length >= 2)))];
-};
+const rawTokens = (text: string): string[] =>
+  [...new Set(wordSegments(text))].filter((token) => token.length >= 2);
 
 const collectMatches = (text: string, pattern: RegExp): string[] => {
   const flags = pattern.global ? pattern.flags : `${pattern.flags}g`;
@@ -450,18 +450,19 @@ const extractStrongTerms = (query: string): { terms: string[]; signals: AutoReca
 
 export const analyzeAutoRecallQuery = (query: string): AutoRecallAnalysis => {
   const normalized = normalizeAutoRecallQuery(query);
-  if (!normalized || STOP_PHRASES.has(normalized)) {
+  if (!normalized || STOP_PHRASES.has(normalized) || controlOnly.test(normalized)) {
     return { eligible: false, terms: [], signals: [] };
   }
 
-  const extracted = extractStrongTerms(query);
+  const source = query.normalize("NFKC");
+  const extracted = extractStrongTerms(source);
   const strong = new Set(extracted.terms);
   const signals = new Set<AutoRecallSignal>(extracted.signals);
   const content: string[] = [];
 
-  for (const token of rawTokens(query)) {
-    const lower = token.toLocaleLowerCase();
-    if (STOP_TOKENS.has(lower) || STOP_PHRASES.has(lower) || isPathFalsePositive(lower)) continue;
+  for (const token of rawTokens(source)) {
+    const lower = token.toLowerCase();
+    if (stopTokens.has(lower) || STOP_TOKENS.has(lower) || STOP_PHRASES.has(lower) || isPathFalsePositive(lower)) continue;
     const signal = classifyToken(token);
     if (signal === "cjk-topic") {
       // 弱中文主题只参与多词门槛，不覆盖 token/路径等其他内容词。
@@ -475,7 +476,7 @@ export const analyzeAutoRecallQuery = (query: string): AutoRecallAnalysis => {
       continue;
     }
     // 拉丁内容词至少 3 个字符，避免 at/is/to 这类功能词凑成 multi-term。
-    if (!isCjkToken(token) && lower.length < 3) continue;
+    if (lower.length < 3 && !/[\p{Script=Han}\p{Script=Hangul}\p{Script=Katakana}\p{Script=Thai}]/u.test(token)) continue;
     content.push(lower);
   }
 
