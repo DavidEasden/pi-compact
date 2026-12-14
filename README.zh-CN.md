@@ -17,6 +17,7 @@
 - 在压缩前检查工具调用与工具结果是否完整配对；发现不安全边界时优先回退到更早的安全边界，找不到任何安全边界才取消本次接管，避免破坏上下文。
 - 生成确定性的事件 ledger，不把规则提取结果伪装成目标、决策或已完成任务。规则派生只提取文件、命令、退出码、测试计数等不需要语义推断的字段，并带 provenance。
 - 历史记录区分 primary/derived：`compaction` 与 `branch_summary` 属于 derived，可用 `sourceClass` 过滤；thinking 保留在 raw 中，不进入默认搜索文本。
+- 提供 `pi_compact_recall` 工具，支持 list/search/read、entry ID、关键词、文件路径、消息类型、分页和原始 entry 回放；长 raw 可用 `offset`/`rawLimit` 分段读取。
 - 关键词检索按文字系统做 Unicode 归一化、ICU 分词和低权重词形模糊匹配；默认不做网络请求。可选的本地语义检索只在进程环境显式设置 `PI_COMPACT_EMBED_MODEL` 时启用，并与关键词结果混合排序。
 - 提供 `/pi-compact-recall` 命令，仅通过 UI 显示召回结果，不触发模型 turn。
 - 提供 `pi_memory_search`、`pi_memory_read`、`pi_memory_propose`、`pi_memory_update` 与 `pi_compact_new_context`。
@@ -354,7 +355,7 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 5. 使用 Pi 1.7.0 的 `buildSessionProjection()` 预演候选 compaction，检查应用 `context_edit` 省略与替换后的保留尾部。结果必须跟在对应调用之后，普通调用必须有结果；已被 checkpoint 替换的前缀不阻塞压缩。边界不安全时在当前 compaction window 内逐个预演更早边界；没有安全边界、无法构造投影或请求中止时取消，不落回 LLM 摘要。Pi 的 `error`、`aborted` assistant 终态允许无结果调用。安全校验通过后，checkpoint 生成出错会降级为指针型 JSON；回退后重新计算 `isSplitTurn`。
 6. Pi 提交 compaction 并发出成功事件后，才在同一文件锁中生成窗口清单并写入 `.pi/pi-compact/windows.jsonl`；窗口 ID 绑定 sessionId 与实际 compaction entry，重复事件不会重复写入。规则派生记忆也在成功后写入。失败或取消不会留下窗口及派生记录。旧 checkpoint 中的 `details.window` 仍可读取，新清单以窗口日志为准。
 
-原始 session entries 是历史事实来源；结构化会话摘要是从 primary 记录生成的确定性摘录索引，带来源 entry IDs 和源哈希，不做语义推断，也不验证原文陈述。用户写入的 memory log 才是长期权威记忆事实来源。交接包随 Pi 的 compaction entry 保存。v4 会话摘要日志记录已提交的交接包和证据增量。按类别保留约束、决定、任务、验证和文件证据，合并重复读取，长用户输入可保留多个片段。兼容读取 v1 至 v3；旧版扩展不识别 v4，使用同一工作区的实例应一起升级。图片等非文本内容在文本提取中仅显示占位信息。
+原始 session entries 是历史事实来源；结构化会话摘要是从 primary 记录生成的确定性摘录索引，带来源 entry IDs 和源哈希，不做语义推断，也不验证原文陈述。用户写入的 memory log 才是长期权威记忆事实来源。交接包随 Pi 的 compaction entry 保存。v5 会话摘要日志记录已提交的交接包和证据增量。按类别保留约束、决定、任务、验证和文件证据；额外记录 `selectedIds`，让入选证据集合跨窗口保持固定顺序。合并重复读取，长用户输入可保留多个片段。兼容读取 v1 至 v4；旧版扩展不识别 v5，使用同一工作区的实例应一起升级。图片等非文本内容在文本提取中仅显示占位信息。
 
 扩展不删除原始 session entries，也不建立独立备份；原文仍依赖 Pi 的 session 存储。有限上下文不能同时展示全部历史。
 
