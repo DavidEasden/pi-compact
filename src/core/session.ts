@@ -213,6 +213,8 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   accept?: (record: HistoryRecord) => boolean;
   /** 已规范化的检索词；提供时跳过 queryTerms，供自动召回高置信门控使用。手动检索不要传此字段。 */
   terms?: string[];
+  /** 可选本地余弦排名，从 1 开始；只在手动检索时传入。 */
+  semantic?: ReadonlyMap<string, number>;
 } = {}): SearchHit[] => {
   const terms = options.terms?.length
     ? [...new Set(options.terms.map(normalizeText).filter((term) => term.length > 0))]
@@ -269,6 +271,27 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   const page = Math.max(1, options.page ?? 1);
   const size = Math.max(1, options.maxResults ?? 8);
   const ranked = hits.sort((a, b) => Number(!!a.focus) - Number(!!b.focus) || b.score - a.score || b.sourceOrdinal - a.sourceOrdinal);
+  const semantic = options.semantic;
+  if (semantic?.size) {
+    // 先分别排名，再用倒数排名融合。双路命中只有一个来源，完整短语优先。
+    const lexical = new Set<string>();
+    for (const [i, hit] of ranked.entries()) {
+      lexical.add(hit.entryId);
+      hit.score = (hit.focus ? 0.4 : 1) / (20 + i + 1);
+      if (phrase && matchedByRecord.get(hit.entryId)?.includes(phrase)) hit.score += 1;
+    }
+    for (const row of candidates) {
+      if (!semantic.has(row.entryId) || lexical.has(row.entryId) || row.sourceClass !== "primary"
+        || row.message?.role !== "user" || (options.kind && options.kind !== "user")
+        || (options.file && !row.files.some((file) => file.includes(options.file!)))) continue;
+      ranked.push({ ...row, score: 0, snippet: "" });
+    }
+    for (const hit of ranked) {
+      const rank = semantic.get(hit.entryId);
+      if (rank) hit.score += 0.95 / (20 + rank);
+    }
+    ranked.sort((a, b) => b.score - a.score || b.sourceOrdinal - a.sourceOrdinal);
+  }
   const seenIds = new Set<string>();
   const seenText = new Set<string>();
   const unique: SearchHit[] = [];

@@ -4,7 +4,8 @@ import { loadConfig } from "./config.ts";
 import { clip, snippetAround } from "./core/content.ts";
 import { indexedBranch, listRecords, rawEntryText, recordsForEntryIds, recordsFromEntries, searchRecords } from "./core/session.ts";
 import { formatSessionSummary, renderSessionSummarySearch, sessionSummaryForBranch } from "./core/summary.ts";
-import type { HistoryRecord, SearchHit, SourceClass } from "./types.ts";
+import { embeddingModel, semanticRanks } from "./core/semantic.ts";
+import type { HistoryRecord, SearchHit, SessionEntryLike, SourceClass } from "./types.ts";
 
 interface RecallInput {
   query?: string;
@@ -194,14 +195,14 @@ export const formatHits = (
   rawSlice?: { offset?: number; limit?: number },
 ): string => formatRecallOutput(hits, raw, maxChars, allowOversizeSingleRaw, rawSlice).text;
 
-const recallHits = (input: RecallInput, ctx: any, userCommand: boolean): HitLike[] => {
+const recallHits = async (input: RecallInput, ctx: any, userCommand: boolean, enabled: boolean, signal?: AbortSignal): Promise<HitLike[]> => {
   // 模型始终只读取当前分支，无法获取时不回退到全部历史。
   const manager = ctx.sessionManager;
   let records: HistoryRecord[];
+  let branch: SessionEntryLike[] | undefined;
   if (userCommand && input.scope === "all") {
     records = recordsFromEntries(manager.getEntries?.() ?? []);
   } else {
-    let branch;
     try { branch = manager.getBranch?.(); } catch { return []; }
     if (!Array.isArray(branch)) return [];
     records = indexedBranch(manager, branch);
@@ -225,7 +226,35 @@ const recallHits = (input: RecallInput, ctx: any, userCommand: boolean): HitLike
     const limited = input.raw === true && input.entryIds?.length === 1 ? matched : matched.slice(0, input.limit ?? 8);
     return limited.map((record) => ({ ...record, score: 1, snippet: record.text }));
   }
-  return searchRecords(records, input.query ?? "", {
+  const query = input.query ?? "";
+  const model = enabled && branch && !input.raw && !input.file && input.scope !== "all"
+    && (!input.kind || input.kind === "user") && input.sourceClass !== "derived" && embeddingModel(query);
+  let semantic: ReadonlyMap<string, number> | undefined;
+  let accept: ((row: HistoryRecord) => boolean) | undefined;
+  if (model && branch) {
+    let sessionId: unknown;
+    try { sessionId = manager.getSessionId?.(); } catch { /* 无会话标识时仅检索关键词。 */ }
+    if (typeof sessionId === "string" && sessionId) {
+      const snapshot = branch.slice();
+      const hidden = new Set<string>();
+      for (const entry of snapshot) {
+        if (entry.type === "context_edit" && typeof entry.targetId === "string") hidden.add(entry.targetId);
+      }
+      accept = (row) => !hidden.has(row.entryId) && !row.message?.excludeFromContext;
+      const cwd = ctx.cwd;
+      try {
+        semantic = await semanticRanks({ manager, cwd, sessionId, model, query, records, hidden, signal });
+      } catch { /* 本地模型不可用时仍保留关键词结果，不记录查询或正文。 */ }
+      // 异步等待期间可能切换会话、分支或收到新的上下文编辑，不能返回旧快照。
+      try {
+        const current = manager.getBranch();
+        if (signal?.aborted || ctx.cwd !== cwd || ctx.sessionManager !== manager || manager.getSessionId() !== sessionId
+          || !Array.isArray(current) || current.length !== snapshot.length || snapshot.some((entry, i) => current[i] !== entry)) return [];
+      } catch { return []; }
+    }
+  }
+  return searchRecords(records, query, {
+    semantic, accept,
     file: input.file,
     kind: input.kind,
     page: input.page,
@@ -270,7 +299,7 @@ export const parseCommand = (args: string): RecallInput => {
   return result;
 };
 
-const outputFor = (input: RecallInput, ctx: any, userCommand = false) => {
+const outputFor = async (input: RecallInput, ctx: any, userCommand = false, signal?: AbortSignal) => {
   const config = loadConfig(ctx.cwd);
   if (input.action === "summary" || input.action === "summary_search") {
     const sessionId = (() => {
@@ -300,7 +329,7 @@ const outputFor = (input: RecallInput, ctx: any, userCommand = false) => {
     const formatted = formatSessionSummary(summary, Math.min(config.sessionSummary.maxChars, config.recallMaxChars));
     return { formatted, source: "session-summary", evidenceCount: summary.evidence.length };
   }
-  const hits = recallHits(input, ctx, userCommand);
+  const hits = await recallHits(input, ctx, userCommand, config.enabled, signal);
   const sliced = input.offset != null || input.rawLimit != null;
   const cursor = input.cursor ?? ((input.page ?? 1) - 1) * (input.limit ?? 8);
   return {
@@ -337,7 +366,7 @@ export const registerRecall = (pi: ExtensionAPI): void => {
       sourceClass: Type.Optional(Type.Union([Type.Literal("primary"), Type.Literal("derived"), Type.Literal("all")])),
     }),
     async execute(_toolCallId: string, input: RecallInput, _signal: AbortSignal, _onUpdate: unknown, ctx: any) {
-      const result = outputFor(input, ctx);
+      const result = await outputFor(input, ctx, false, _signal);
       return {
         content: [{ type: "text", text: result.formatted.text }],
         details: {
@@ -354,7 +383,7 @@ export const registerRecall = (pi: ExtensionAPI): void => {
     description: "仅在界面显示历史或当前 session 摘要，不发送给模型；支持 scope:all 与 raw 分段读取",
     handler: async (args: string, ctx: any) => {
       const input = parseCommand(args);
-      const { formatted } = outputFor(input, ctx, true);
+      const { formatted } = await outputFor(input, ctx, true, ctx.signal);
       ctx.ui?.notify?.(formatted.text, "info");
     },
   });
