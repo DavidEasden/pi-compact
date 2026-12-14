@@ -1,7 +1,7 @@
 {
   "name": "pi-compact",
-  "version": "0.10.1",
-  "description": "不依赖 LLM 的 Pi 自动压缩、精确历史召回与上下文增强扩展",
+  "version": "0.10.2",
+  "description": "LLM-free automatic compaction, exact history recall, and context-enhancement extension for Pi",
   "type": "module",
   "engines": {
     "node": ">=22.19.0"
