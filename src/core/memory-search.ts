@@ -1,4 +1,5 @@
-import { queryTerms } from "./content.ts";
+import { normalizeText as normalize, queryTerms, wordSegments } from "./language/text.ts";
+import { weakMatcher } from "./language/fuzzy.ts";
 import type { MemoryRecord } from "../types.ts";
 
 const STATUS_ORDER: Record<MemoryRecord["status"], number> = {
@@ -46,8 +47,6 @@ const PRIORITY_WEIGHT: Record<MemoryRecord["priority"], number> = {
   low: 0,
 };
 
-const normalize = (value: string): string => value.normalize("NFKC").replace(/\s+/g, " ").trim().toLocaleLowerCase();
-
 const countOccurrences = (text: string, term: string): number => {
   if (!term) return 0;
   let count = 0;
@@ -81,11 +80,9 @@ const searchableText = (record: MemoryRecord): string => normalize([
 ].join("\n"));
 
 const tokenLength = (content: string): number => {
-  if (typeof Intl.Segmenter === "function") {
-    const segmenter = new Intl.Segmenter("zh", { granularity: "word" });
-    return Math.max(1, [...segmenter.segment(content)].filter((item) => item.isWordLike).length);
-  }
-  return Math.max(1, content.match(/[\p{L}\p{N}_.\-/]+/gu)?.length ?? 0);
+  let count = 0;
+  for (const _ of wordSegments(content)) count++;
+  return Math.max(1, count);
 };
 
 /**
@@ -97,7 +94,8 @@ export const searchMemoryRecords = (
   query: string,
   options: MemorySearchOptions = {},
 ): MemoryRecord[] => {
-  const terms = [...new Set(queryTerms(query).map(normalize).filter(Boolean))];
+  const terms = queryTerms(query);
+  const weak = weakMatcher(query);
   if (terms.length === 0) return [];
 
   const searchable = records.map((record) => ({ record, text: searchableText(record), length: tokenLength(record.content) }));
@@ -126,7 +124,7 @@ export const searchMemoryRecords = (
         const lengthNorm = 1 - 0.75 + 0.75 * (length / averageLength);
         textScore += inverseDocumentFrequency * saturatedFrequency / Math.max(0.5, lengthNorm);
       }
-      if (matchedTerms === 0) return undefined;
+      if (matchedTerms === 0 && !weak?.(normalize(record.content))) return undefined;
 
       const allTermsBonus = matchedTerms === terms.length ? 1.6 : 0;
       const phraseBonus = terms.length > 1 && text.includes(queryText) ? 1.2 : 0;
@@ -141,7 +139,8 @@ export const searchMemoryRecords = (
     })
     .filter((item): item is { record: MemoryRecord; score: number; matchedTerms: number } => item !== undefined)
     .sort((left, right) => (
-      right.score - left.score
+      Number(right.matchedTerms > 0) - Number(left.matchedTerms > 0)
+      || right.score - left.score
       || right.matchedTerms - left.matchedTerms
       || right.record.updatedAt.localeCompare(left.record.updatedAt)
       || left.record.id.localeCompare(right.record.id)

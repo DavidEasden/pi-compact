@@ -1,4 +1,6 @@
 import { matchSnippet, queryTerms } from "./content.ts";
+import { normalizeText } from "./language/text.ts";
+import { weakMatcher } from "./language/fuzzy.ts";
 import type { MemoryRecord } from "../types.ts";
 
 /**
@@ -151,11 +153,13 @@ export interface MemorySearchResult {
  */
 export const formatMemorySearch = (records: MemoryRecord[], options?: { header?: string; query?: string }): MemorySearchResult => {
   const terms = queryTerms(options?.query ?? "");
+  const weak = weakMatcher(options?.query ?? "");
   const header = options?.header ?? `pi-compact memory (${records.length})`;
   const entryFor = (record: MemoryRecord): string => {
     const title = `- [${record.id}] ${record.status} ${record.kind} prio=${record.priority} author=${record.author} v${record.version}${record.supersedes ? ` supersedes=${record.supersedes}` : ""}`;
-    const lower = record.content.toLocaleLowerCase();
+    const lower = normalizeText(record.content);
     const matched = terms.filter((term) => lower.includes(term));
+    if (!matched.length && weak) matched.push(weak(lower) ?? "");
     const snippet = record.content.length > MEMORY_SEARCH_ENTRY_CHARS
       ? `${matchSnippet(record.content, matched, MEMORY_SEARCH_ENTRY_CHARS)}\n  …[本条已截断，共 ${record.content.length} 字符；用 pi_memory_read 读取 ${record.id}]`
       : record.content;

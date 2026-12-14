@@ -1,4 +1,6 @@
 import type { MessageLike } from "../types.ts";
+import { normalizeText, originalPosition } from "./language/text.ts";
+export { queryTerms, tokenize } from "./language/text.ts";
 
 export const thinkingOf = (content: unknown): string => {
   if (!Array.isArray(content)) return "";
@@ -130,8 +132,8 @@ export const clipToBoundary = (text: string, start: number, maxChars: number): s
 
 export const snippetAround = (text: string, term: string, maxChars: number): string => {
   if (!text) return "";
-  const needle = term.toLocaleLowerCase();
-  const position = needle ? text.toLocaleLowerCase().indexOf(needle) : 0;
+  const needle = normalizeText(term);
+  const position = originalPosition(text, needle);
   const pos = position < 0 ? 0 : position;
   const lineStart = text.lastIndexOf("\n", Math.max(0, pos)) + 1;
   // 优先从命中行的行首开始，避免跨到上一行。
@@ -139,45 +141,11 @@ export const snippetAround = (text: string, term: string, maxChars: number): str
     ? lineStart
     : Math.max(lineStart, pos - Math.min(180, Math.floor(Math.max(0, maxChars) / 4)));
   const clipped = clipToBoundary(text, rawStart, maxChars);
-  if (position < 0 || !needle || clipped.toLocaleLowerCase().includes(needle)) return clipped;
+  if (position < 0 || !needle || normalizeText(clipped).includes(needle)) return clipped;
   // 句界可能落在命中词前；窗口很小时优先保留命中词，而非行首。
   const left = Math.max(0, Math.min(Math.floor(maxChars / 4), maxChars - term.length));
   const start = Math.max(lineStart, pos - left);
   return text.slice(start, start + Math.max(0, maxChars));
-};
-
-const STOP_WORDS = new Set(["this", "that", "with", "from", "the", "and", "之前", "这个", "那个", "然后", "需要"]);
-const segmenter = typeof Intl.Segmenter === "function" ? new Intl.Segmenter("zh", { granularity: "word" }) : undefined;
-
-/** 保留完整技术词与中文连续串；补充拆词和相邻汉字，避免 ICU 版本差异吞掉短词。 */
-export const tokenize = (text: string): string[] => {
-  const source = text.trim().slice(0, 2048);
-  const words = new Set<string>();
-  const add = (word: string) => {
-    if (word.length >= 2 || /^\p{Script=Han}$/u.test(source)) words.add(word.toLocaleLowerCase());
-  };
-  for (const match of source.matchAll(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}_./\\-])+(?:\+\+|#)?/gu)) {
-    const word = match[0];
-    if (!/[\p{L}\p{N}]/u.test(word)) continue;
-    if (/^\p{Script=Han}/u.test(word)) {
-      add(word);
-      const chars = Array.from(word);
-      if (segmenter) for (const { segment } of segmenter.segment(word)) if (segment.length > 1) add(segment);
-      for (let i = 1; i < chars.length; i++) add(chars[i - 1] + chars[i]);
-    } else {
-      add(word);
-      for (const part of word.split(/[_.\/\\-]+|(?<=[a-z0-9])(?=[A-Z])/)) add(part);
-    }
-  }
-  return [...words];
-};
-
-export const queryTerms = (query: string): string[] => {
-  const terms = tokenize(query).filter((term) => !STOP_WORDS.has(term));
-  if (!terms.length) return [];
-  const phrase = query.trim().toLocaleLowerCase();
-  if (phrase.length <= 256 && !terms.includes(phrase)) terms.unshift(phrase);
-  return terms.slice(0, 64);
 };
 
 /** 单条结果按稀有度排序后的命中词取景；相距较远时同时保留两个位置。 */
@@ -186,7 +154,7 @@ export const matchSnippet = (text: string, terms: string[], budget = 600): strin
   if (text.length <= budget) return text;
   const first = terms[0] ?? "";
   const focus = snippetAround(text, first, budget);
-  const lower = focus.toLocaleLowerCase();
+  const lower = normalizeText(focus);
   const second = terms.find((term) => !lower.includes(term));
   if (!second || budget < 96) return focus;
   const width = Math.floor((budget - 3) / 2);

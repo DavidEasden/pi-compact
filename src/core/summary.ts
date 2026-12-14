@@ -4,6 +4,8 @@ import type { HistoryRecord } from "../types.ts";
 import { appendJsonl, incrementalReader, stableHash, readJsonl } from "./jsonl.ts";
 import { withLogLock } from "./lock.ts";
 import { queryTerms } from "./content.ts";
+import { normalizeText } from "./language/text.ts";
+import { weakMatcher } from "./language/fuzzy.ts";
 import { buildHandoff, encodeHistoryData, isHandoffManifest, rankedEvidence, selectEvidence, validEvidence } from "./handoff.ts";
 import type { HandoffManifest, SessionEvidence } from "./handoff.ts";
 
@@ -258,12 +260,13 @@ export const renderSessionSummary = (event: SessionSummaryEvent, maxChars: numbe
 export const searchSessionSummary = (event: Pick<SessionSummaryEvent, "evidence">, query: string, limit = 8): SessionEvidence[] => {
   const terms = queryTerms(query);
   if (terms.length === 0) return [];
-  const phrase = query.trim().toLocaleLowerCase();
+  const phrase = normalizeText(query);
+  const weak = weakMatcher(query);
   return event.evidence
     .map((item, index) => {
-      const text = `${item.excerpt}\n${item.command ?? ""}\n${item.files.join(" ")}`.toLocaleLowerCase();
-      const score = terms.reduce((n, term) => n + (text.includes(term) ? term === phrase ? 5 : 1 : 0), 0);
-      return { item, index, score };
+      const text = normalizeText(`${item.excerpt}\n${item.command ?? ""}\n${item.files.join(" ")}`);
+      const exact = terms.reduce((n, term) => n + (text.includes(term) ? term === phrase ? 5 : 1 : 0), 0);
+      return { item, index, score: exact || (weak?.(text) ? 0.2 : 0) };
     })
     .filter((result) => result.score > 0)
     .sort((a, b) => b.score - a.score || b.index - a.index)

@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { HISTORY_TOOL } from "./handoff.ts";
+import { normalizeText } from "./language/text.ts";
+import { weakMatcher } from "./language/fuzzy.ts";
 import { runtimeStats } from "./runtime-stats.ts";
 import type { HistoryRecord, MessageLike, SearchHit, SessionEntryLike, SourceClass } from "../types.ts";
 import { messageFiles, messageKinds, messageText, queryTerms, matchSnippet, thinkingOf, toolCallIds } from "./content.ts";
@@ -112,6 +114,7 @@ interface BranchIndex {
   pending: Map<string, { name: string; files: string[] }>;
   // 稀疏倒排表只为实际查询过的词构建，每次只扫描新增记录。
   terms: Map<string, { length: number; ids: Set<string> }>;
+  weak: Map<string, WeakMap<HistoryRecord, string>>;
 }
 
 const branches = new WeakMap<object, BranchIndex>();
@@ -121,7 +124,7 @@ const byCorpus = new WeakMap<HistoryRecord[], BranchIndex>();
 export const indexedBranch = (manager: object, entries: SessionEntryLike[]): HistoryRecord[] => {
   let index = branches.get(manager);
   if (!index || index.entries.length > entries.length || index.entries.some((entry, i) => entry !== entries[i])) {
-    index = { entries: [], records: [], pending: new Map(), terms: new Map() };
+    index = { entries: [], records: [], pending: new Map(), terms: new Map(), weak: new Map() };
     branches.set(manager, index);
     byCorpus.set(index.records, index);
   }
@@ -166,7 +169,7 @@ const postings = (records: HistoryRecord[], terms: string[]) => {
   });
   const start = Math.min(records.length, ...pending.map(({ row }) => row.length));
   for (let i = start; i < records.length; i++) {
-    const text = searchText(records[i]).toLocaleLowerCase();
+    const text = normalizeText(searchText(records[i]));
     for (const { term, row } of pending) {
       if (i >= row.length && text.includes(term)) row.ids.add(records[i].entryId);
     }
@@ -212,10 +215,20 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   terms?: string[];
 } = {}): SearchHit[] => {
   const terms = options.terms?.length
-    ? [...new Set(options.terms.map((term) => term.toLocaleLowerCase()).filter((term) => term.length > 0))]
+    ? [...new Set(options.terms.map(normalizeText).filter((term) => term.length > 0))]
     : queryTerms(query);
   if (terms.length === 0 && !options.file) return [];
   const index = postings(records, terms);
+  const phrase = options.terms ? "" : normalizeText(query);
+  const weak = options.terms ? undefined : weakMatcher(query);
+  // 仅记住当前分支最近四次自然语言查询的命中词或空串；不缓存正文。
+  const cache = weak && index ? byCorpus.get(records)?.weak : undefined;
+  const matches = cache?.get(phrase) ?? new WeakMap<HistoryRecord, string>();
+  if (cache) {
+    cache.delete(phrase);
+    cache.set(phrase, matches);
+    if (cache.size > 4) cache.delete(cache.keys().next().value!);
+  }
   const candidates = records.filter((record) => {
     if (options.accept && !options.accept(record)) return false;
     if (!options.sourceClass && isEcho(record)) return false;
@@ -227,21 +240,26 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   const documentFrequency = new Map<string, number>();
   const matchedByRecord = new Map<string, string[]>();
   for (const record of candidates) {
-    const lower = index ? "" : searchText(record).toLocaleLowerCase();
+    const lower = index ? "" : normalizeText(searchText(record));
     const matched = terms.filter((term) => index ? index.get(term)!.ids.has(record.entryId) : lower.includes(term));
     matchedByRecord.set(record.entryId, matched);
     for (const term of matched) documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1);
   }
   const hits: SearchHit[] = [];
-  const phrase = options.terms ? "" : query.trim().toLocaleLowerCase();
   const weight = (term: string) => 1 + 4 / (documentFrequency.get(term) ?? 1)
     + (term === phrase ? 5 : 0) + (/[a-z]+\d{2,}|[._/\\-]/i.test(term) ? 2 : 0);
   candidates.forEach((record) => {
     if (options.file && !record.files.some((file) => file.includes(options.file!))) return;
     if (options.kind && !record.kinds.includes(options.kind as any)) return;
     const matched = matchedByRecord.get(record.entryId) ?? [];
-    if (terms.length > 0 && matched.length === 0) return;
-    const fileBoost = options.file || record.files.some((file) => terms.some((term) => file.toLocaleLowerCase().includes(term))) ? 8 : 0;
+    if (terms.length > 0 && matched.length === 0) {
+      if (!weak) return;
+      const focus = matches.get(record) ?? weak(normalizeText(record.text)) ?? "";
+      matches.set(record, focus);
+      if (focus) hits.push({ ...record, score: record.sourceClass === "derived" ? 0.01 : 0.05, snippet: "", focus });
+      return;
+    }
+    const fileBoost = options.file || record.files.some((file) => terms.some((term) => normalizeText(file).includes(term))) ? 8 : 0;
     const lengthNorm = 1 / Math.log10(10 + record.text.length);
     const derivedWeight = record.sourceClass === "derived" ? 0.2 : 1;
     const score = (matched.reduce((total, term) => total + weight(term), 0) + fileBoost) * lengthNorm * derivedWeight;
@@ -250,7 +268,7 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   });
   const page = Math.max(1, options.page ?? 1);
   const size = Math.max(1, options.maxResults ?? 8);
-  const ranked = hits.sort((a, b) => b.score - a.score || b.sourceOrdinal - a.sourceOrdinal);
+  const ranked = hits.sort((a, b) => Number(!!a.focus) - Number(!!b.focus) || b.score - a.score || b.sourceOrdinal - a.sourceOrdinal);
   const seenIds = new Set<string>();
   const seenText = new Set<string>();
   const unique: SearchHit[] = [];
@@ -270,7 +288,7 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   }
   return unique.slice(start, pageLimit).map((hit) => {
     const matched = matchedByRecord.get(hit.entryId) ?? [];
-    const focus = matched.length ? [...matched].sort((a, b) => weight(b) - weight(a)) : [options.file ?? ""];
+    const focus = matched.length ? [...matched].sort((a, b) => weight(b) - weight(a)) : [hit.focus ?? options.file ?? ""];
     return { ...hit, focus: focus[0], snippet: matchSnippet(`${hit.text}\n${hit.files.join(" ")}`, focus) };
   });
 };
