@@ -33,7 +33,7 @@ Pi packages execute extension code, so review the source before installing.
 Pin to a release tag (recommended — pinned refs are not moved by `pi update --extensions` or `pi update --all`):
 
 ```bash
-pi install git:github.com/DavidEasden/pi-compact@v0.9.1
+pi install git:github.com/DavidEasden/pi-compact@v0.10.0
 ```
 
 Or track the default branch without pinning:
@@ -45,14 +45,14 @@ pi install git:github.com/DavidEasden/pi-compact
 SSH shorthand and raw HTTPS URLs work too:
 
 ```bash
-pi install git:git@github.com:DavidEasden/pi-compact@v0.9.1
-pi install https://github.com/DavidEasden/pi-compact@v0.9.1
+pi install git:git@github.com:DavidEasden/pi-compact@v0.10.0
+pi install https://github.com/DavidEasden/pi-compact@v0.10.0
 ```
 
 Notes:
 
 - The `git:` prefix enables `host/user/repo` and `git@host:user/repo` shorthands; without it, only protocol URLs (`https://`, `http://`, `ssh://`, `git://`) are accepted.
-- `v0.9.1` must be an existing tag or commit (create and push it once with `git tag v0.9.1 && git push origin v0.9.1`). To move to a newer tag later, re-run `pi install git:github.com/DavidEasden/pi-compact@<new-tag>`.
+- `v0.10.0` must be an existing tag or commit (create and push it once with `git tag v0.10.0 && git push origin v0.10.0`). To move to a newer tag later, re-run `pi install git:github.com/DavidEasden/pi-compact@<new-tag>`.
 - Global installs are cloned to `~/.pi/agent/git/github.com/DavidEasden/pi-compact`; with `-l` (project settings), the clone lives at `.pi/git/github.com/DavidEasden/pi-compact` and the project auto-installs any missing packages on startup after being trusted.
 - Try the package without installing it:
 
@@ -65,7 +65,7 @@ pi -e git:github.com/DavidEasden/pi-compact
 The same code is published to npm as `pi-compact`:
 
 ```bash
-pi install npm:pi-compact@0.9.1
+pi install npm:pi-compact@0.10.0
 ```
 
 Or track the latest published version:
@@ -82,7 +82,7 @@ pi -e npm:pi-compact
 
 Notes:
 
-- A versioned spec such as `npm:pi-compact@0.9.1` is pinned, so `pi update --extensions` and `pi update --all` skip it.
+- A versioned spec such as `npm:pi-compact@0.10.0` is pinned, so `pi update --extensions` and `pi update --all` skip it.
 - Global installs go under `~/.pi/agent/npm/`; with `-l` (project settings) they go under `.pi/npm/`.
 
 ### Try locally
