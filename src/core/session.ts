@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { HISTORY_TOOL } from "./handoff.ts";
+import { runtimeStats } from "./runtime-stats.ts";
 import type { HistoryRecord, MessageLike, SearchHit, SessionEntryLike, SourceClass } from "../types.ts";
 import { messageFiles, messageKinds, messageText, queryTerms, matchSnippet, thinkingOf, toolCallIds } from "./content.ts";
 
@@ -35,6 +37,11 @@ export const classifySource = (entry: SessionEntryLike, message?: MessageLike): 
   if (entry.type === "compaction" || entry.type === "branch_summary") return "derived";
   const customType = String(entry.customType ?? message?.customType ?? "");
   if (DERIVED_CUSTOM_TYPES.has(customType)) return "derived";
+  if (message?.role === "toolResult" && HISTORY_TOOL.test(message.toolName ?? "")) return "derived";
+  if (message?.role === "assistant" && Array.isArray(message.content)) {
+    const calls = message.content.filter((part) => part?.type === "toolCall");
+    if (calls.length && calls.every((part) => HISTORY_TOOL.test(part.name))) return "derived";
+  }
   return "primary";
 };
 
@@ -45,13 +52,17 @@ const recordFromMessage = (entry: IdentifiedSessionEntry, message: MessageLike, 
     ? message.customType
     : typeof entry.customType === "string" ? entry.customType : undefined;
   const thinkingText = thinkingOf(message.content);
+  // 混合批次仍保留普通工具，查询参数和模型提议只允许显式回放。
+  const visible = message.role === "assistant" && Array.isArray(message.content)
+    ? { ...message, content: message.content.filter((part) => part?.type !== "toolCall" || !HISTORY_TOOL.test(part.name)) }
+    : message;
   return {
     entryId: entry.id,
     parentId: entry.parentId,
     timestamp: entry.timestamp,
     kinds: messageKinds(message) as HistoryRecord["kinds"],
-    text: messageText(message),
-    files: messageFiles(message),
+    text: messageText(visible),
+    files: messageFiles(visible),
     toolCallIds: toolCallIds(message),
     sourceOrdinal,
     raw: entry,
@@ -95,6 +106,79 @@ export const recordsFromEntries = (entries: SessionEntryLike[], allowedIds?: Set
   return result;
 };
 
+interface BranchIndex {
+  entries: SessionEntryLike[];
+  records: HistoryRecord[];
+  pending: Map<string, { name: string; files: string[] }>;
+  // 稀疏倒排表只为实际查询过的词构建，每次只扫描新增记录。
+  terms: Map<string, { length: number; ids: Set<string> }>;
+}
+
+const branches = new WeakMap<object, BranchIndex>();
+const byCorpus = new WeakMap<HistoryRecord[], BranchIndex>();
+
+/** Pi 分支是不可变条目的浅拷贝。切换分支、重载或替换同 ID 对象均丢弃旧索引。 */
+export const indexedBranch = (manager: object, entries: SessionEntryLike[]): HistoryRecord[] => {
+  let index = branches.get(manager);
+  if (!index || index.entries.length > entries.length || index.entries.some((entry, i) => entry !== entries[i])) {
+    index = { entries: [], records: [], pending: new Map(), terms: new Map() };
+    branches.set(manager, index);
+    byCorpus.set(index.records, index);
+  }
+  runtimeStats.recall.reused += index.records.length;
+  for (let i = index.entries.length; i < entries.length; i++) {
+    const entry = entries[i];
+    const record = entryToRecord(entry, index.records.length);
+    index.entries.push(entry);
+    if (!record) continue;
+    const message = record.message;
+    if (message?.role === "assistant" && Array.isArray(message.content)) {
+      for (const part of message.content) {
+        if (part?.type !== "toolCall" || typeof part.id !== "string" || typeof part.name !== "string") continue;
+        index.pending.set(part.id, { name: part.name, files: messageFiles({ content: [part] }) });
+      }
+    }
+    if (message?.role === "toolResult" && message.toolCallId) {
+      const call = index.pending.get(message.toolCallId);
+      index.pending.delete(message.toolCallId);
+      if (call && (!message.toolName || call.name === message.toolName)) {
+        record.files = [...new Set([...call.files, ...record.files])];
+        if (HISTORY_TOOL.test(call.name)) record.sourceClass = "derived";
+      }
+    }
+    index.records.push(record);
+    runtimeStats.recall.indexed++;
+  }
+  return index.records;
+};
+
+const searchText = (record: HistoryRecord) => `${record.text}\n${record.files.join(" ")}`;
+const postings = (records: HistoryRecord[], terms: string[]) => {
+  const index = byCorpus.get(records);
+  // 大历史退回逐条匹配，限制常驻命中集合；不缓存正文副本。
+  if (!index || records.length > 20000 || terms.length > 24) return undefined;
+  const pending = terms.map((term) => {
+    const row = index.terms.get(term) ?? { length: 0, ids: new Set<string>() };
+    index.terms.delete(term);
+    index.terms.set(term, row);
+    if (index.terms.size > 24) index.terms.delete(index.terms.keys().next().value!);
+    return { term, row };
+  });
+  const start = Math.min(records.length, ...pending.map(({ row }) => row.length));
+  for (let i = start; i < records.length; i++) {
+    const text = searchText(records[i]).toLocaleLowerCase();
+    for (const { term, row } of pending) {
+      if (i >= row.length && text.includes(term)) row.ids.add(records[i].entryId);
+    }
+  }
+  for (const { row } of pending) row.length = records.length;
+  return index.terms;
+};
+
+const isEcho = (record: HistoryRecord): boolean => record.sourceClass === "derived"
+  && (record.customType === "pi-compact-auto-recall" || record.customType === "pi-compact-recall"
+    || record.kinds.includes("tool_result") || record.kinds.includes("tool_call"));
+
 export const activeEntryIds = (sessionManager: any): Set<string> => {
   try {
     const branch = sessionManager.getBranch?.();
@@ -129,7 +213,9 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
     ? [...new Set(options.terms.map((term) => term.toLocaleLowerCase()).filter((term) => term.length > 0))]
     : queryTerms(query);
   if (terms.length === 0 && !options.file) return [];
+  const index = postings(records, terms);
   const candidates = records.filter((record) => {
+    if (!options.sourceClass && isEcho(record)) return false;
     if (options.sourceClass && options.sourceClass !== "all" && record.sourceClass !== options.sourceClass) return false;
     return true;
   });
@@ -138,8 +224,8 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   const documentFrequency = new Map<string, number>();
   const matchedByRecord = new Map<string, string[]>();
   for (const record of candidates) {
-    const lower = `${record.text}\n${record.files.join(" ")}`.toLocaleLowerCase();
-    const matched = terms.filter((term) => lower.includes(term));
+    const lower = index ? "" : searchText(record).toLocaleLowerCase();
+    const matched = terms.filter((term) => index ? index.get(term)!.ids.has(record.entryId) : lower.includes(term));
     matchedByRecord.set(record.entryId, matched);
     for (const term of matched) documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1);
   }
@@ -194,6 +280,7 @@ export const listRecords = (records: HistoryRecord[], options: {
   sourceClass?: SourceClass | "all";
 } = {}): HistoryRecord[] => {
   const filtered = records.filter((record) => {
+    if (!options.sourceClass && isEcho(record)) return false;
     if (options.sourceClass && options.sourceClass !== "all" && record.sourceClass !== options.sourceClass) return false;
     if (options.kind && !record.kinds.includes(options.kind as any)) return false;
     return true;

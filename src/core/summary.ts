@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { HistoryRecord } from "../types.ts";
-import { appendJsonl, stableHash, readJsonl } from "./jsonl.ts";
+import { appendJsonl, incrementalReader, stableHash, readJsonl } from "./jsonl.ts";
 import { withLogLock } from "./lock.ts";
 import { queryTerms } from "./content.ts";
 import { buildHandoff, encodeHistoryData, isHandoffManifest, rankedEvidence, selectEvidence, validEvidence } from "./handoff.ts";
@@ -125,14 +125,13 @@ const toEvent = (row: StoredSessionSummaryEvent, evidence: SessionEvidence[]): S
   hash: row.hash,
 });
 
-export const readSessionSummaryEvents = (cwd: string, sessionId: string): SessionSummaryEvent[] => {
-  const rows = readJsonl(logPath(cwd, sessionId));
-  const accepted: SessionSummaryEvent[] = [];
-  const byCompaction = new Map<string, SessionSummaryEvent>();
-  let previousHash = "";
+const replaySummaries = (rows: unknown[], sessionIdHash: string, previous: SessionSummaryEvent[] = []): SessionSummaryEvent[] => {
+  const accepted = [...previous];
+  const byCompaction = new Map(previous.map((event) => [event.compactionEntryId, event]));
+  let previousHash = previous.at(-1)?.hash ?? "";
   for (const row of rows) {
     if (!isStoredEvent(row) || row.seq !== accepted.length + 1 || row.previousHash !== previousHash || row.hash !== stableHash(hashable(row))) break;
-    if (row.sessionIdHash !== sessionKey(sessionId)) break;
+    if (row.sessionIdHash !== sessionIdHash) break;
     let evidence: SessionEvidence[];
     if (row.version !== undefined) {
       const maxEvidence = Math.max(1, row.maxEvidence ?? 1);
@@ -149,6 +148,18 @@ export const readSessionSummaryEvents = (cwd: string, sessionId: string): Sessio
   }
   return accepted;
 };
+
+export const readSessionSummaryEvents = (cwd: string, sessionId: string): SessionSummaryEvent[] =>
+  replaySummaries(readJsonl(logPath(cwd, sessionId)), sessionKey(sessionId));
+
+export const summaryReader = incrementalReader<SessionSummaryEvent[]>((rows, previous, path) => {
+  const hash = basename(path, ".jsonl");
+  const state = replaySummaries(rows, hash, previous);
+  return {
+    state, valid: state.length === (previous?.length ?? 0) + rows.length,
+    weight: state.reduce((total, row) => total + row.evidence.length, 0),
+  };
+});
 
 export const appendSessionSummary = (input: {
   cwd: string;
@@ -199,7 +210,10 @@ export const appendSessionSummary = (input: {
 
 export const sessionSummaryForBranch = (cwd: string, sessionId: string | undefined, compactionEntryIds: string[]): SessionSummaryEvent | undefined => {
   if (!sessionId) return undefined;
-  const events = readSessionSummaryEvents(cwd, sessionId);
+  return latestBranchSummary(readSessionSummaryEvents(cwd, sessionId), compactionEntryIds);
+};
+
+export const latestBranchSummary = (events: SessionSummaryEvent[], compactionEntryIds: string[]): SessionSummaryEvent | undefined => {
   const byCompaction = new Map(events.map((event) => [event.compactionEntryId, event]));
   for (const id of [...compactionEntryIds].reverse()) {
     const event = byCompaction.get(id);

@@ -7,13 +7,13 @@ import { buildHandoff, supplementalEvidence } from "./core/handoff.ts";
 import { buildDetails, checkpointHandoff, renderLedger } from "./core/ledger.ts";
 import { hashRecords, recordsFromProjectedEntries } from "./core/session.ts";
 import { runtimeStats, trackUsage, trackWindow } from "./core/runtime-stats.ts";
-import { appendMemoryEvents, contentHash, loadMemories, memoryLogPath, readWindowEvents, withMemoryLogLock, withWindowLogLock } from "./core/store.ts";
+import { appendMemoryEvents, contentHash, loadMemories, memoryLogPath, memoryReader, readWindowEvents, withMemoryLogLock, withWindowLogLock } from "./core/store.ts";
 import type { MemoryEventInput } from "./core/store.ts";
 import { buildWindowManifest, persistWindowManifest } from "./core/window.ts";
 import { renderWorkingHint } from "./core/working.ts";
-import { appendSessionSummary, renderSessionSummary, sessionSummaryForBranch, sessionSummaryLogPath } from "./core/summary.ts";
+import { appendSessionSummary, latestBranchSummary, renderSessionSummary, sessionSummaryForBranch, sessionSummaryLogPath, summaryReader } from "./core/summary.ts";
 import type { SessionSummaryEvent } from "./core/summary.ts";
-import type { MemoryRecord, SessionEntryLike } from "./types.ts";
+import type { SessionEntryLike } from "./types.ts";
 
 // SDK 根入口会静态加载 CLI、UI 和模型模块；优先只加载宿主本身使用的 session-manager 实现。
 // 虚拟模块/编译版运行时不支持 import.meta.resolve，且 npm 安装的扩展未必带 peer 依赖；
@@ -285,24 +285,30 @@ const forgetReadCache = (path: string): void => {
 
 const statKeyOf = (path: string): string => {
   try {
-    const stat = statSync(path);
-    return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    const stat = statSync(path, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
   } catch {
     return "missing";
   }
 };
 
 /** 按 path 的 stat + 额外 key 缓存只读结果；读取前后 stat 变化时不缓存。 */
-const cachedRead = <T>(path: string, extraKey: string, load: () => T): T => {
+const cachedRead = <T>(path: string, extraKey: string, load: () => T): T | undefined => {
   const before = statKeyOf(path);
   const key = `${before}|${extraKey}`;
   const cached = readCache.get(path);
+  if (before === "missing") {
+    forgetReadCache(path);
+    return undefined;
+  }
   if (cached?.key === key) {
+    runtimeStats.read.hits++;
     // LRU：命中时重新插到末尾。
     readCache.delete(path);
     readCache.set(path, cached);
     return cached.value as T;
   }
+  runtimeStats.read.misses++;
   forgetReadCache(path);
   const value = load();
   const valueBytes = estimateRetainedBytes(value, READ_CACHE_MAX_ENTRY_BYTES);
@@ -312,21 +318,43 @@ const cachedRead = <T>(path: string, extraKey: string, load: () => T): T => {
       const oldest = readCache.keys().next().value;
       if (oldest === undefined) break;
       forgetReadCache(oldest);
+      runtimeStats.read.evictions++;
     }
     readCache.set(path, { key, value, sizeBytes });
     readCacheBytes += sizeBytes;
-  }
+  } else runtimeStats.read.rejected++;
   return value;
 };
 
-const readInjectionMemories = (cwd: string): MemoryRecord[] => cachedRead(memoryLogPath(cwd), "", () => loadMemories(cwd));
+/** 只把当前会话可用的权威提示及指纹放进热缓存，大量 provisional 不再挤占它。 */
+const readInjectionMemories = (cwd: string, sessionId: string | undefined, maxChars: number) => {
+  const path = memoryLogPath(cwd);
+  return cachedRead(path, JSON.stringify([sessionId, maxChars]), () => {
+    const { state, incremental } = memoryReader.read(path);
+    if (incremental) runtimeStats.read.incremental++;
+    const records = state.records.filter((record) => record.author === "user"
+      && (record.status === "pinned" || record.status === "active")
+      && (record.scope !== "session" || (!!sessionId && record.sessionId === sessionId)));
+    const text = records.length ? renderWorkingHint(records, maxChars).content : "";
+    return { text, hash: contentHash(text) };
+  });
+};
 
-const readInjectionSummary = (cwd: string, sessionId: string, compactionIds: string[]): SessionSummaryEvent | undefined => (
-  cachedRead(sessionSummaryLogPath(cwd, sessionId), compactionIds.join(","), () => sessionSummaryForBranch(cwd, sessionId, compactionIds))
-);
+const readInjectionSummary = (cwd: string, sessionId: string, compactionIds: string[]): SessionSummaryEvent | undefined => {
+  const path = sessionSummaryLogPath(cwd, sessionId);
+  return cachedRead(path, JSON.stringify(compactionIds), () => {
+    const { state, incremental } = summaryReader.read(path);
+    if (incremental) runtimeStats.read.incremental++;
+    return latestBranchSummary(state, compactionIds);
+  });
+};
 
-/** 仅供测试在直接改写日志后清理读取缓存，避免依赖文件系统 mtime 精度。 */
-export const clearInjectionReadCaches = (): void => { readCache.clear(); readCacheBytes = 0; };
+export const clearInjectionReadCaches = (): void => {
+  readCache.clear();
+  readCacheBytes = 0;
+  memoryReader.clear();
+  summaryReader.clear();
+};
 
 const fallbackCheckpoint = (reason: string, keptEntryId: string, tokensBefore: number, summaryMaxChars: number) => ({
   compaction: {
@@ -412,18 +440,10 @@ export const registerHooks = (pi: ExtensionAPI): void => {
       }
     }
 
-    // 方案 A：压缩指针提示——仅在当前分支存在 pi-compact compaction 时追加。
-
-    // 方案 B：只加载 author=user 且 pinned/active 的权威记忆，不注入 provisional/rule/model。
-    // 这些记录是用户通过 /remember 显式写入的，符合安全报告建议 2（仅显式批准的数据）。
-    let userAuthorityRecords: MemoryRecord[] = [];
+    let authority;
     if (config.memory.enabled && config.memory.pinnedInjection) {
       try {
-        userAuthorityRecords = readInjectionMemories(ctx.cwd).filter((record) => (
-          record.author === "user"
-          && (record.status === "pinned" || record.status === "active")
-          && (record.scope !== "session" || record.sessionId === sessionId)
-        ));
+        authority = readInjectionMemories(ctx.cwd, sessionId, config.memory.hintMaxChars);
       } catch (error) {
         // 记忆读取失败不应阻断请求。
         if (config.debug) console.log(`[pi-compact] memory read failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -440,9 +460,8 @@ export const registerHooks = (pi: ExtensionAPI): void => {
       sourceHash: String(compactionDetails.sourceHash ?? "").slice(0, 16),
       keptEntryId: compactionDetails.keptEntryId ?? lastPiCompactEntry?.firstKeptEntryId ?? "?",
     }));
-    const memFp = contentHash(JSON.stringify(userAuthorityRecords
-      .map((record) => ({ id: record.id, kind: record.kind, status: record.status, priority: record.priority, pinned: record.pinned, createdAt: record.createdAt, content: record.content }))
-      .sort((left, right) => left.id.localeCompare(right.id))));
+    const memoryHint = authority?.text ?? "";
+    const memFp = authority?.hash ?? "";
     // 用摘要事件链 hash 作为指纹；cache hit 时无需渲染摘要文本。
     const summaryHash = summary?.hash ?? "";
     const cacheKey = `${ctx.cwd}\u0000${sessionId ?? ""}|${compactionEntryId}|${pointerFp}|${summaryHash}|${memFp}|${config.memory.hintMaxChars}|${config.sessionSummary.maxChars}`;
@@ -475,12 +494,6 @@ export const registerHooks = (pi: ExtensionAPI): void => {
       `keptEntryId=${compactionDetails.keptEntryId ?? lastPiCompactEntry.firstKeptEntryId ?? "?"}`,
       summaryText,
     ].filter(Boolean).join("\n") : "";
-
-    let memoryHint = "";
-    if (userAuthorityRecords.length > 0) {
-      const hint = renderWorkingHint(userAuthorityRecords, config.memory.hintMaxChars);
-      if (hint.content) memoryHint = hint.content;
-    }
 
     const chars = memoryHint.length + context.length;
     const tokens = estimateTokensFromText(memoryHint) + estimateTokensFromText(context);

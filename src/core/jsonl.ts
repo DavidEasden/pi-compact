@@ -49,6 +49,10 @@ export const readJsonl = (path: string): unknown[] => {
   } catch {
     return [];
   }
+  return parseRows(text);
+};
+
+const parseRows = (text: string): unknown[] => {
   const rows: unknown[] = [];
   for (const line of text.split("\n")) {
     const trimmed = line.trim();
@@ -60,6 +64,32 @@ export const readJsonl = (path: string): unknown[] => {
     }
   }
   return rows;
+};
+
+/** 只读重放。文件变化时先核对旧字节的完整摘要，不依赖大小或尾行推断只追加。
+ * 写入事务不能使用它。仅保留最近两份小日志的重放状态，不缓存断链或未封行的结果。 */
+export const incrementalReader = <T>(replay: (rows: unknown[], previous: T | undefined, path: string) => {
+  state: T; valid: boolean; weight?: number;
+}) => {
+  const cache = new Map<string, { bytes: number; digest: string; state: T }>();
+  return {
+    clear: () => cache.clear(),
+    read(path: string) {
+      const data = readFileSync(path);
+      const previous = cache.get(path);
+      cache.delete(path);
+      const hash = (buffer: Buffer) => createHash("sha256").update(buffer).digest("hex");
+      const reuse = previous && data.length >= previous.bytes && hash(data.subarray(0, previous.bytes)) === previous.digest;
+      const start = reuse ? previous.bytes : 0;
+      const rows = parseRows(data.toString("utf8", start));
+      const result = replay(rows, reuse ? previous.state : undefined, path);
+      if (result.valid && data.at(-1) === 10 && data.length <= 4 * 1024 * 1024 && (result.weight ?? 0) <= 20000) {
+        if (cache.size >= 2) cache.delete(cache.keys().next().value!);
+        cache.set(path, { bytes: data.length, digest: hash(data), state: result.state });
+      }
+      return { state: result.state, incremental: !!reuse };
+    },
+  };
 };
 
 export const appendJsonlBatch = (path: string, values: unknown[]): void => {

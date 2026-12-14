@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
 import { clip } from "./core/content.ts";
-import { activeEntryIds, listRecords, rawEntryText, recordsForEntryIds, recordsFromEntries, searchRecords } from "./core/session.ts";
+import { indexedBranch, listRecords, rawEntryText, recordsForEntryIds, recordsFromEntries, searchRecords } from "./core/session.ts";
 import { renderSessionSummary, renderSessionSummarySearch, sessionSummaryForBranch } from "./core/summary.ts";
 import type { HistoryRecord, SearchHit, SourceClass } from "./types.ts";
 
@@ -178,12 +178,16 @@ export const formatHits = (
 ): string => formatRecallOutput(hits, raw, maxChars, allowOversizeSingleRaw, rawSlice).text;
 
 const recallHits = (input: RecallInput, ctx: any, userCommand: boolean): HitLike[] => {
-  const entries = ctx.sessionManager.getEntries?.() ?? [];
-  // 即使绕过 schema 直接调用工具，也不能扩大到兄弟分支。
-  const allowed = userCommand && input.scope === "all" ? undefined : activeEntryIds(ctx.sessionManager);
-  let records = recordsFromEntries(entries, allowed);
-  if (input.sourceClass === "primary" || input.sourceClass === "derived") {
-    records = records.filter((record) => record.sourceClass === input.sourceClass);
+  // 模型始终只读取当前分支，无法获取时不回退到全部历史。
+  const manager = ctx.sessionManager;
+  let records: HistoryRecord[];
+  if (userCommand && input.scope === "all") {
+    records = recordsFromEntries(manager.getEntries?.() ?? []);
+  } else {
+    let branch;
+    try { branch = manager.getBranch?.(); } catch { return []; }
+    if (!Array.isArray(branch)) return [];
+    records = indexedBranch(manager, branch);
   }
   const limit = input.limit ?? 8;
   // 续读仅消费原页余下的结果；结束后仍可按下一页翻页。
@@ -199,7 +203,8 @@ const recallHits = (input: RecallInput, ctx: any, userCommand: boolean): HitLike
     return listed.map((record) => ({ ...record, score: 1, snippet: record.text }));
   }
   if (input.entryIds?.length || input.action === "read") {
-    const matched = recordsForEntryIds(records, input.entryIds ?? []);
+    const matched = recordsForEntryIds(records, input.entryIds ?? []).filter((record) =>
+      !input.sourceClass || input.sourceClass === "all" || record.sourceClass === input.sourceClass);
     const limited = input.raw === true && input.entryIds?.length === 1 ? matched : matched.slice(0, input.limit ?? 8);
     return limited.map((record) => ({ ...record, score: 1, snippet: record.text }));
   }

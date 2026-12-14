@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { MemoryEvent, MemoryRecord, WindowEvent, WindowManifest } from "../types.ts";
-import { appendJsonl, appendJsonlBatch, ensureDir, hashText, readJsonl, stableHash } from "./jsonl.ts";
+import { appendJsonl, appendJsonlBatch, ensureDir, hashText, incrementalReader, readJsonl, stableHash } from "./jsonl.ts";
 import { withLogLock } from "./lock.ts";
 import { isMemoryEvent, projectMemories } from "./projector.ts";
 
@@ -80,10 +80,11 @@ const trustedPrefix = <T extends { seq: number; prevHash: string; hash: string }
   rows: unknown[],
   isEvent: (value: unknown) => value is T,
   hashOf: (event: T) => string,
+  previous?: { seq: number; hash: string },
 ): T[] => {
   const events: T[] = [];
-  let expectedSeq = 1;
-  let prevHash = "";
+  let expectedSeq = (previous?.seq ?? 0) + 1;
+  let prevHash = previous?.hash ?? "";
   for (const row of rows) {
     if (!isEvent(row)) break;
     if (row.seq !== expectedSeq || row.prevHash !== prevHash) break;
@@ -123,6 +124,24 @@ export const readMemoryEvents = (cwd: string): MemoryEvent[] => trustedPrefix(re
 export const readWindowEvents = (cwd: string): WindowEvent[] => trustedPrefix(readJsonl(windowLogPath(cwd)), isWindowEvent, hashWindowEvent);
 
 export const loadMemories = (cwd: string): MemoryRecord[] => projectMemories(readMemoryEvents(cwd));
+
+interface MemorySnapshot {
+  seq: number;
+  hash: string;
+  records: MemoryRecord[];
+}
+
+/** 增量重放必须保留全部状态，避免对已失效、非用户或重复 ID 的记录作出不同裁决。 */
+export const memoryReader = incrementalReader<MemorySnapshot>((rows, previous) => {
+  const events = trustedPrefix(rows, isMemoryEvent, hashMemoryEvent, previous);
+  const last = events.at(-1) ?? previous;
+  const records = projectMemories(events, previous?.records);
+  return {
+    state: { records, seq: last?.seq ?? 0, hash: last?.hash ?? "" },
+    valid: events.length === rows.length,
+    weight: records.length,
+  };
+});
 
 export type MemoryEventInput = Omit<MemoryEvent, "seq" | "ts" | "prevHash" | "hash"> & { ts?: string };
 

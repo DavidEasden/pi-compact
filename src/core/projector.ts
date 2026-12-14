@@ -62,7 +62,7 @@ const cloneRecord = (record: MemoryRecord): MemoryRecord => ({ ...record, source
  * 纯函数：按 seq 折叠事件为当前记忆状态。
  * 重复 seq 以文件顺序首次出现为准；指向不存在或已终结记录的变更会被忽略，旧事件不能静默覆盖。
  */
-export const projectMemories = (events: MemoryEvent[]): MemoryRecord[] => {
+export const projectMemories = (events: MemoryEvent[], previous: MemoryRecord[] = []): MemoryRecord[] => {
   const seenSeq = new Set<number>();
   const unique: MemoryEvent[] = [];
   for (const event of events) {
@@ -72,7 +72,7 @@ export const projectMemories = (events: MemoryEvent[]): MemoryRecord[] => {
   }
   unique.sort((left, right) => left.seq - right.seq || left.ts.localeCompare(right.ts));
 
-  const byId = new Map<string, MemoryRecord>();
+  const byId = new Map(previous.map((item) => [item.id, cloneRecord(item)]));
   for (const event of unique) {
     if (event.type === "create") {
       if (byId.has(event.recordId) || !validCreatePayload(event.payload as Record<string, unknown>)) continue;
