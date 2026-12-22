@@ -459,4 +459,4 @@ Online model API responses and billing, manual TUI interactions, and long-runnin
 
 ## License
 
-MIT
+[MITNC-1.0](https://github.com/the-shop/mitnc) (MIT + NO CLAUDE License). See [LICENSE](LICENSE).

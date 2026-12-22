@@ -464,4 +464,4 @@ tests/                   单元测试
 
 ## 许可证
 
-MIT
+[MITNC-1.0](https://github.com/the-shop/mitnc)（MIT + NO CLAUDE License），详见 [LICENSE](LICENSE)。
