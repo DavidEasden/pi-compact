@@ -1,6 +1,6 @@
 {
   "name": "pi-compact",
-  "version": "0.10.2",
+  "version": "0.11.0",
   "description": "LLM-free automatic compaction, exact history recall, and context-enhancement extension for Pi",
   "type": "module",
   "engines": {
