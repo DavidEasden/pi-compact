@@ -201,7 +201,7 @@ export const appendSessionSummary = (input: {
       ? events.find((event) => event.compactionEntryId === input.parentCompactionEntryId)
       : undefined;
     const maxEvidence = Math.max(1, input.maxEvidence ?? 80);
-    const { added, evidence } = buildHandoff(input.records, parent?.evidence ?? [], maxEvidence, input.excerptChars);
+    const { added, evidence } = buildHandoff(input.records, parent?.evidence ?? [], maxEvidence, input.excerptChars, input.handoff);
     const stored: StoredSessionSummaryEvent = {
       seq: events.length + 1,
       version: 5,
@@ -278,7 +278,7 @@ export const searchSessionSummary = (event: Pick<SessionSummaryEvent, "evidence"
   const weak = weakMatcher(query);
   return event.evidence
     .map((item, index) => {
-      const text = normalizeText(`${item.excerpt}\n${item.command ?? ""}\n${item.files.join(" ")}`);
+      const text = normalizeText([item.excerpt, item.command, ...item.files, ...(item.tasks ?? []).map((task) => task.subject)].join("\n"));
       const exact = terms.reduce((n, term) => n + (text.includes(term) ? term === phrase ? 5 : 1 : 0), 0);
       return { item, index, score: exact || (weak?.(text) ? 0.2 : 0) };
     })

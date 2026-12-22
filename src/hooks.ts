@@ -555,7 +555,7 @@ export const registerHooks = (pi: ExtensionAPI): void => {
       const records = recordsBeforeCut(branch, keptEntryId);
       // 准备阶段只计算。窗口与派生记忆在宿主确认提交之后才持久化。
       // 窗口 ID 此时尚未确认，传入 undefined；session_compact 成功后才写入最终 windowId。
-      let evidence;
+      let handoff;
       const sessionId = sessionIdOf(ctx);
       if (sessionId && config.sessionSummary.enabled && config.sessionSummary.inject) {
         const parentIds = compactionIdsOf(branch);
@@ -567,10 +567,11 @@ export const registerHooks = (pi: ExtensionAPI): void => {
             // 父摘要不可读时仍交接当前窗口的投影证据。
           }
         }
-        evidence = buildHandoff(records, previous?.evidence ?? [], config.sessionSummary.maxEvidence).evidence;
+        handoff = buildHandoff(records, previous?.evidence ?? [], config.sessionSummary.maxEvidence, undefined,
+          event.reason === "manual" && typeof event.customInstructions === "string" ? event.customInstructions : undefined);
       }
       const ledger = renderLedger(records, event.reason, keptEntryId, config.summaryMaxChars, {
-        evidence, handoffMaxChars: config.sessionSummary.maxChars,
+        evidence: handoff?.evidence, focus: handoff?.focus, handoffMaxChars: config.sessionSummary.maxChars,
       });
       const details = buildDetails(records, event.reason, keptEntryId, ledger.omitted, ledger.text.length, config.summaryMaxChars, undefined, ledger.sourceHash);
       details.isSplitTurn = keptEntryId === proposedKeptEntryId ? isSplitTurn : isSplitAt(branch, keptEntryId);

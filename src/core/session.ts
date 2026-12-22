@@ -88,7 +88,10 @@ export const recordsFromProjectedEntries = (entries: Array<{ sourceEntry: unknow
     const sourceEntry = projected.sourceEntry as SessionEntryLike;
     const message = projected.messages.find((candidate: any) => candidate?.role !== "system") as MessageLike | undefined;
     if (!message || !sourceEntry.id) continue;
-    result.push(recordFromMessage(sourceEntry as IdentifiedSessionEntry, message, ordinal));
+    // Pi 替换工具正文时保留原 details；不能从它恢复被替换的任务内容。
+    const editedPlan = message.role === "toolResult" && message.toolName === "todo"
+      && sourceEntry.message && sourceEntry.message.content !== message.content;
+    result.push(recordFromMessage(sourceEntry as IdentifiedSessionEntry, editedPlan ? { ...message, details: undefined } : message, ordinal));
     ordinal++;
   }
   return result;

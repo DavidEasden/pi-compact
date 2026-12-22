@@ -197,7 +197,10 @@ Run Pi's native command:
 
 ```text
 /compact
+/compact Focus on ZX-418 and src/parser.ts
 ```
+
+With handoff injection enabled, optional instructions prioritize matching excerpts for this compaction only. Matching is local and lexical: it looks for error codes, paths, identifiers and keywords in the visible prefix and retained branch evidence, before clipping new excerpts. The extension does not execute the instructions, save them as memory, or search omitted raw entries. No match uses the ordinary selection.
 
 Pi's native `/compact` command calls its normal compaction flow. When `enabled` and `overrideDefaultCompaction` are both `true`, this extension receives the `session_before_compact` event and replaces Pi's default LLM summary with its deterministic checkpoint. The extension does not register a separate compaction command. When `enabled` or `overrideDefaultCompaction` is `false`, `/compact` keeps Pi's default summary behavior.
 
@@ -345,6 +348,12 @@ During compaction:
 5. Previews each candidate compaction with Pi 1.7.0's `buildSessionProjection()`, checking the retained tail after omissions and replacements. Results must follow their calls, and ordinary calls must have results; the replaced prefix does not block compaction. Unsafe boundaries fall back only to earlier candidates in the current compaction window, after previewing each candidate. No safe boundary, failed projection, or an aborted request cancels compaction without falling back to LLM summarization. Pi's `error`/`aborted` assistant states may have calls without results. Once validation passes, checkpoint generation errors degrade to pointer JSON; a changed boundary gets a recomputed `isSplitTurn`.
 6. Only after Pi commits compaction and emits success does the extension generate and append a window manifest under the log lock. Window IDs bind the session and actual compaction entry, so repeated events do not append duplicates. Rule-derived memories are also written after success, along with a session-scoped deterministic work summary that accumulates along the current branch's compaction chain and keeps excerpts, files, and entry IDs under `.pi/pi-compact/sessions/` in a hash-named per-session log. Cancellation and failure leave no window, derived records, or summary. Legacy `details.window` remains readable; new manifests live in `.pi/pi-compact/windows.jsonl`.
 
+Each `handoff.items` entry links the reported state directly to its source:
+
+- `focused` marks a match for this request. User messages get half of the budget left after the JSON header; either side can borrow unused space. The latest substantive request can grow beyond 360 characters. A source ID remains available when the full text does not fit.
+- `checkStatus` records a reported outcome (`passed`, `failed`, `cancelled` or `unknown`). Commands are distinguished before clipping, including arguments. Only a definitive retry of the same command supersedes an earlier result. Passing lint does not clear a failed test. If you focus on an older diagnostic, `supersededBy` points to the retry that replaced it. A later successful, paired `edit` or `write` reports `modifiedBy` and marks prior passes `needsRecheck`. This does not detect arbitrary shell edits.
+- `tasks` comes from the latest successful pi-todo `details.tasks` snapshot in the summarized history. An empty snapshot clears the plan. Under pressure, active and pending tasks take precedence, with `omittedTasks` counting omitted entries. A task marked completed is not proof that checks passed. Without a compatible snapshot there is no inferred plan.
+
 Original session entries are the source of historical truth; a structured session summary is a deterministic excerpt index generated from primary records, carrying source entry IDs and the source hash — it makes no semantic inferences and does not verify statements. The user-written memory log is the sole source of authoritative durable memory. Pi persists the handoff in its compaction entry. The v5 summary log stores committed handoffs and evidence deltas, balancing constraints, decisions, tasks, checks and files; it records `selectedIds` so the admitted evidence set keeps a fixed order across windows. Repeated reads are coalesced; long user messages can retain multiple excerpts. Readers support v1–v4. Upgrade all instances sharing a workspace before writing v5 logs. Non-text content such as images shows only placeholder information in the text extraction.
 
 The extension does not delete original session entries and does not create a separate backup; the raw text still relies on Pi's session storage. A finite context cannot display all history at once.
@@ -404,6 +413,8 @@ src/core/auto-recall.ts  Query signals and stop words
 src/core/recall-hint.ts  Branch filtering, deduplication and bounded hints
 src/core/lock.ts         Synchronous log lock, owner-token reclaim, portable start-time identity
 src/core/handoff.ts      Evidence extraction and handoff priorities
+src/core/focus.ts        Per-compaction focus matching
+src/core/work-state.ts   Reported task snapshots, changes and check results
 src/core/ledger.ts       Bounded handoff checkpoint and audit details
 src/core/session.ts      Session entry conversion, sourceClass, search, and raw replay
 src/core/jsonl.ts        Corruption-safe JSONL I/O

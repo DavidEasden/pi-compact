@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { stableHash } from "../src/core/jsonl.ts";
+import { recordsFromEntries } from "../src/core/session.ts";
 import { appendSessionSummary, readSessionSummaryEvents, renderSessionSummary, renderSessionSummarySearch, searchSessionSummary, sessionSummaryForBranch, sessionSummaryLogPath } from "../src/core/summary.ts";
 import type { HistoryRecord } from "../src/types.ts";
 
@@ -72,6 +73,24 @@ test("摘要证据达到上限时优先保留初始请求和用户补充要求",
     ],
   });
   assert.deepEqual(event.evidence.map((item) => item.entryId), ["u1", "u2"]);
+}));
+
+test("跨窗修改在低配额下仍会把旧检查标为待复核，重放不影响父窗口或兄弟分支", async () => withTemp((cwd) => {
+  const opts = { cwd, sessionId: "checks", sourceHash: "source", maxEvidence: 2 };
+  const parent = appendSessionSummary({ ...opts, compactionEntryId: "base", records: recordsFromEntries([
+    { type: "message", id: "goal", message: { role: "user", content: "执行任务" } },
+    { type: "message", id: "test", message: { role: "bashExecution", command: "npm test", output: "ok", exitCode: 0 } },
+  ]) });
+  const changed = appendSessionSummary({ ...opts, parentCompactionEntryId: "base", compactionEntryId: "edit", records: recordsFromEntries([
+    { type: "message", id: "call", message: { role: "assistant", content: [{ type: "toolCall", id: "w", name: "write", arguments: { path: "a.ts" } }] } },
+    { type: "message", id: "write", message: { role: "toolResult", toolName: "write", toolCallId: "w", isError: false, content: "ok" } },
+  ]) });
+  const other = appendSessionSummary({ ...opts, parentCompactionEntryId: "base", compactionEntryId: "sibling", records: [] });
+  assert.deepEqual(changed.evidence.map((item) => item.entryId), ["goal", "test"]);
+  assert.equal(changed.evidence[1].needsRecheck, true);
+  assert.equal(parent.evidence[1].needsRecheck, undefined);
+  assert.deepEqual(other.evidence, parent.evidence);
+  assert.deepEqual(readSessionSummaryEvents(cwd, opts.sessionId), [parent, changed, other]);
 }));
 
 test("摘要搜索返回可回查来源并受输出预算限制", async () => withTemp((cwd) => {

@@ -197,7 +197,10 @@ pi install -l /absolute/path/to/pi-compact
 
 ```text
 /compact
+/compact 重点保留 ZX-418 和 src/parser.ts
 ```
+
+开启交接包注入时，可以指定本次压缩的重点。扩展在本次可见的待压缩历史和当前分支已保留的证据中，按错误码、路径、标识符和关键词匹配，先查找再裁剪新摘录。不会执行这些指令、把指令写入记忆或回查已省略的原文。未命中时沿用普通排序。
 
 Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和 `overrideDefaultCompaction` 都为 `true` 时，本扩展接收 `session_before_compact` 事件，并用确定性 checkpoint 替换 Pi 默认的 LLM 摘要。扩展不再注册单独的压缩命令。当 `enabled` 或 `overrideDefaultCompaction` 为 `false` 时，`/compact` 保留 Pi 默认的摘要行为。
 
@@ -351,6 +354,12 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 5. 使用 Pi 1.7.0 的 `buildSessionProjection()` 预演候选 compaction，检查应用 `context_edit` 省略与替换后的保留尾部。结果必须跟在对应调用之后，普通调用必须有结果；已被 checkpoint 替换的前缀不阻塞压缩。边界不安全时在当前 compaction window 内逐个预演更早边界；没有安全边界、无法构造投影或请求中止时取消，不落回 LLM 摘要。Pi 的 `error`、`aborted` assistant 终态允许无结果调用。安全校验通过后，checkpoint 生成出错会降级为指针型 JSON；回退后重新计算 `isSplitTurn`。
 6. Pi 提交 compaction 并发出成功事件后，才在同一文件锁中生成窗口清单并写入 `.pi/pi-compact/windows.jsonl`；窗口 ID 绑定 sessionId 与实际 compaction entry，重复事件不会重复写入。规则派生记忆也在成功后写入。失败或取消不会留下窗口及派生记录。旧 checkpoint 中的 `details.window` 仍可读取，新清单以窗口日志为准。
 
+交接包直接在 `handoff.items` 的来源项上标记状态：
+
+- `focused` 表示本次指定重点的命中。扣除 JSON 头部后，一半预算预留给用户原文，两侧可借用剩余额度。最近的实质请求可扩展到 360 字符以上，放不下的内容可按来源 ID 回查。
+- `checkStatus` 记录检查报告的结果（`passed`、`failed`、`cancelled` 或 `unknown`）。按截断前含参数的命令区分检查，只有同一命令明确成功或失败的重试才替代此前结果。lint 通过不会清除测试失败。指定重点命中已被重试替代的旧日志时，`supersededBy` 指向新结果。后续配对成功的 `edit`、`write` 用 `modifiedBy` 标记，并为之前通过的检查标记 `needsRecheck`。不会推断任意 shell 命令是否修改了文件。
+- `tasks` 来自已压缩历史中最近一次成功的 pi-todo `details.tasks` 快照。空快照清空计划。预算不足时优先保留进行中和待办项，`omittedTasks` 记录省略数。任务标为已完成不代表验证已通过；没有兼容快照时不猜测进度。
+
 原始 session entries 是历史事实来源；结构化会话摘要是从 primary 记录生成的确定性摘录索引，带来源 entry IDs 和源哈希，不做语义推断，也不验证原文陈述。用户写入的 memory log 才是长期权威记忆事实来源。交接包随 Pi 的 compaction entry 保存。v5 会话摘要日志记录已提交的交接包和证据增量。按类别保留约束、决定、任务、验证和文件证据；额外记录 `selectedIds`，让入选证据集合跨窗口保持固定顺序。合并重复读取，长用户输入可保留多个片段。兼容读取 v1 至 v4；旧版扩展不识别 v5，使用同一工作区的实例应一起升级。图片等非文本内容在文本提取中仅显示占位信息。
 
 扩展不删除原始 session entries，也不建立独立备份；原文仍依赖 Pi 的 session 存储。有限上下文不能同时展示全部历史。
@@ -410,6 +419,8 @@ src/core/auto-recall.ts  自动召回查询信号与停用词
 src/core/recall-hint.ts  当前分支过滤、去重及有界提示
 src/core/lock.ts         同步日志锁、owner-token 回收、跨平台启动时间身份
 src/core/handoff.ts      分支证据提取与交接优先级
+src/core/focus.ts        单次压缩重点匹配
+src/core/work-state.ts   任务快照、修改和检查结果
 src/core/ledger.ts       有界交接 checkpoint 与审计 details
 src/core/session.ts      session entry 转换、sourceClass、搜索和原文回放
 src/core/jsonl.ts        损坏安全的 JSONL 读写

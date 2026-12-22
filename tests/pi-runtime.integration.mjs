@@ -69,6 +69,74 @@ test("Pi SDK：元数据边界的 overflow retry 实际恢复", async () => {
   } finally { h.close(); }
 });
 
+test("Pi SDK：手动重点、原文、独立验证与任务快照抵达 provider，指令不跨窗", async () => {
+  const payloads = [];
+  const h = await createHarness({
+    persistent: true, systemPrompt: null, config: { sessionSummary: { maxEvidence: 9 } },
+    after: (pi) => pi.on("before_provider_request", (event) => { payloads.push(structuredClone(event.payload)); }),
+  });
+  try {
+    const goal = "需求说明。".repeat(75) + "独立预算标记" + "背景信息。".repeat(80);
+    const goalId = h.sm.appendMessage(user(goal));
+    const bash = (command, output, exitCode) => h.sm.appendMessage({ role: "bashExecution", command, output, exitCode,
+      cancelled: false, truncated: false, timestamp: Date.now() });
+    const hit = bash("node report.js", "进度".repeat(800) + "ZX-418：导入差异" + "进度".repeat(800), 0);
+    const hidden = h.sm.appendMessage(user("ZX-418：被撤回的输入"));
+    h.sm.appendContextEdit(hidden, null);
+    const failure = bash("npm test", "FAIL parser.test.ts", 1);
+    for (let i = 0; i < 32; i++) bash("echo " + i, "后台输出", 0);
+    const lint = bash("npm run lint", "检查通过", 0);
+    const tasks = [{ key: "import", subject: "复查导入差异", status: "in_progress" }];
+    const result = (name, args, details) => {
+      const call = toolCall(name, args);
+      h.sm.appendMessage(assistant(call, { stopReason: "toolUse" }));
+      return h.sm.appendMessage({ role: "toolResult", toolCallId: call.id, toolName: name, isError: false,
+        content: [{ type: "text", text: "已记录" }], details, timestamp: Date.now() });
+    };
+    const planId = result("todo", { tasks }, { version: 1, tasks });
+    h.sm.appendMessage(user("继续")); h.sm.appendMessage(assistant("收到")); h.sync();
+    const instruction = "重点保留 ZX-418，仅本次筛选";
+    await h.session.compact(instruction);
+    const first = h.compactions()[0];
+    assert.ok(first.summary.length <= 3000);
+    const { handoff } = JSON.parse(first.summary);
+    const byId = (id) => handoff.items.find((item) => item.entryId === id);
+    assert.equal(byId(goalId).excerpt, goal);
+    assert.equal(byId(hit).focused, true);
+    assert.match(byId(hit).excerpt, /ZX-418/);
+    assert.equal(byId(failure).checkStatus, "failed");
+    assert.equal(byId(lint).checkStatus, "passed");
+    assert.deepEqual(byId(planId).tasks, tasks);
+    const committed = sessionSummaryRows(h.cwd)[0];
+    assert.deepEqual(committed.handoff, handoff);
+    assert.ok(committed.selectedIds.includes(hit));
+    assert.doesNotMatch(JSON.stringify([committed, rows(h.cwd, "memory"), first]), /仅本次筛选|被撤回的输入/);
+    h.queue(async (context, options) => {
+      await options.onPayload?.({ messages: context.messages, systemPrompt: context.systemPrompt }, options.model);
+      return assistant("继续检查");
+    });
+    await h.session.prompt("继续");
+    const received = JSON.stringify(payloads[0]);
+    for (const marker of ["ZX-418", "独立预算标记", "复查导入差异", "FAIL parser.test.ts"]) {
+      assert.equal(received.split(marker).length - 1, 1, marker);
+    }
+    assert.doesNotMatch(received, /仅本次筛选|被撤回的输入/);
+    const modified = result("edit", { path: "src/parser.ts" }, {});
+    const retry = bash("npm test", "1 passed", 0);
+    h.sm.appendMessage(user("继续")); h.sm.appendMessage(assistant("重试结束")); h.sync();
+    await h.session.compact();
+    const second = h.compactions()[1];
+    const items = JSON.parse(second.summary).handoff.items;
+    assert.ok(!items.some((item) => item.focused || item.entryId === failure));
+    assert.ok(items.some((item) => item.entryId === retry && item.checkStatus === "passed" && !item.needsRecheck));
+    assert.ok(items.some((item) => item.entryId === lint && item.needsRecheck));
+    assert.ok(items.some((item) => item.entryId === modified && item.modifiedBy === "edit"));
+    assert.ok(items.some((item) => item.entryId === planId && item.tasks[0].key === "import"));
+    assert.deepEqual(SessionManager.open(h.sm.getSessionFile()).buildSessionContext().messages, h.session.messages);
+    assert.deepEqual(h.errors, []);
+  } finally { h.close(); }
+});
+
 for (const reason of ["overflow", "threshold"]) {
   test(`Pi SDK：${reason} 后首次请求和下一轮请求均携带一份可回查的交接包`, async () => {
     const payloads = [];

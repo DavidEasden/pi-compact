@@ -132,3 +132,129 @@ test("交接包在最终转义之后遵守两层预算，允许按来源 ID 降�
   }
   assert.deepEqual(checkpointHandoff(render(650, 650))!.items.map((item) => item.entryId), ["goal", "correction"]);
 });
+
+const check = (id: string, command: string, exitCode?: number, output = "日志") =>
+  entry(id, { role: "bashExecution", command, output, exitCode });
+const plan = (id: string, tasks: unknown[], isError = false) =>
+  entry(id, { role: "toolResult", toolName: "todo", isError, content: "任务列表", details: { tasks } });
+
+test("手动重点在证据条数和单条截断之前选取，只交接投影可见的原文", () => {
+  const logs = "进度".repeat(600);
+  const records = recordsFromEntries([
+    user("first", "检查导入"), check("hit", "node importer.js", 0, logs + "定位 ZX-418：旧输入" + logs),
+    ...Array.from({ length: 90 }, (_, i) => check("n" + i, "echo " + i, 0)),
+    ...readPair(3), user("last", "整理报告"),
+    entry("recall", { role: "toolResult", toolName: "pi_compact_recall", content: "ZX-418 派生回声" }),
+    entry("private", { role: "bashExecution", command: "echo ZX-418", output: "私有输出", excludeFromContext: true }),
+    entry("hidden", { role: "assistant", content: [{ type: "thinking", thinking: "ZX-418 隐藏内容" }] }),
+  ]);
+  const render = (instructions?: string) => renderLedger(records, "manual", "tail", 12000,
+    buildHandoff(records, [], 7, undefined, instructions)).text;
+  const ordinary = render();
+  assert.equal(render(" "), ordinary);
+  assert.equal(render("无匹配 KQ-999"), ordinary);
+  assert.doesNotMatch(ordinary, /ZX-418/);
+  const focused = render("重点保留 ＺＸ-４１８ 和 src/3.ts，不要记录本句");
+  const items = checkpointHandoff(focused)!.items;
+  assert.ok(items.some((item) => item.focused && item.entryId === "hit" && item.excerpt.includes("ZX-418") && item.command === "node importer.js"));
+  assert.ok(items.some((item) => item.focused && item.files?.includes("src/3.ts")));
+  assert.doesNotMatch(focused, /不要记录本句|隐藏内容|私有输出|派生回声|文件代码/);
+  const committed = buildHandoff(records, [], 7, undefined, checkpointHandoff(focused));
+  assert.ok(committed.evidence.find((row) => row.entryId === "hit")?.excerpt.includes("ZX-418"));
+  assert.equal(buildHandoff([], committed.evidence, 7).focus.size, 0);
+});
+
+test("指定中文短关键词可找回旧诊断，已重试的失败不会重新成为当前状态", () => {
+  const rows = recordsFromEntries([
+    check("old", "npm test", 1, "FAIL 缓存失效"), check("retry", "npm test", 0, "ok"),
+    check("lint", "npm run lint", 1, "FAIL lint"),
+  ]);
+  for (const instructions of ["请关注缓存", "重点保留缓存"]) {
+    const summary = buildHandoff(rows, [], 10, undefined, instructions);
+    const manifest = checkpointHandoff(renderLedger(rows, "manual", "tail", 3000, summary).text)!;
+    const old = manifest.items.find((item) => item.focused);
+    assert.equal(old?.entryId, "old");
+    assert.equal(old.supersededBy, "retry");
+    assert.deepEqual(manifest.items.filter((item) => item.checkStatus && !item.supersededBy)
+      .map((item) => [item.entryId, item.checkStatus]), [["retry", "passed"], ["lint", "failed"]]);
+    const committed = buildHandoff(rows, [], 10, undefined, manifest);
+    assert.deepEqual(buildHandoff([], committed.evidence, 10).evidence.map((item) => item.entryId), ["retry", "lint"]);
+  }
+});
+
+test("用户原文独立预留、优先最近实质请求，并借用未消耗的工具预算", () => {
+  const latest = "  " + "上下文".repeat(125) + "独立中段" + "输入".repeat(160) + "  ";
+  const history = [user("initial", "启动项目"), user("latest", latest), user("go", "  继续  ")];
+  const noise = Array.from({ length: 100 }, (_, i) => check("test" + i, "npm test -- " + i, 1, "FAIL long.log " + "内容".repeat(500)));
+  const older = Array.from({ length: 110 }, (_, i) => user("older" + i, "较早的要求" + i));
+  for (const extra of [[], noise]) {
+    const rows = recordsFromEntries([...older, ...history, ...extra]);
+    const summary = buildHandoff(rows, [], 20);
+    const text = renderLedger(rows, "threshold", "tail", 12000, summary).text;
+    assert.ok(text.length <= 3000);
+    const delivered = checkpointHandoff(text)!;
+    assert.equal(delivered.items.find((item) => item.entryId === "latest")?.excerpt, latest);
+    assert.ok(!supplementalEvidence(summary.evidence, delivered).some((row) => row.entryId === "latest"));
+    const next = buildHandoff([], summary.evidence, 20);
+    assert.equal(checkpointHandoff(renderLedger([], "manual", "tail", 12000, next).text)!.items
+      .find((item) => item.entryId === "latest")?.excerpt, latest);
+  }
+  const long = recordsFromEntries([user("long", "原".repeat(2100))]);
+  const summary = buildHandoff(long, [], 10);
+  const size = (limit: number) => checkpointHandoff(renderLedger(long, "manual", "tail", limit, summary).text)!.items[0].excerpt.length;
+  assert.equal(size(3000), 2100);
+  assert.ok(size(1500) > size(900) && size(900) > 360);
+});
+
+test("检查按完整命令和参数区分，成功重试只消除对应失败，未完成的重试不能清除失败", () => {
+  const prefix = "npm test -- " + "a".repeat(120);
+  const suffix = "z".repeat(240);
+  const command = prefix + "left" + suffix;
+  const first = buildHandoff(recordsFromEntries([
+    check("left", command, 1), check("right", prefix + "right" + suffix, 0), check("lint", "npm run lint", 0),
+    entry("cancel", { role: "bashExecution", command, cancelled: true }), check("unknown", "npm run build"),
+    entry("claim", { role: "assistant", content: "检查已全部完成" }),
+  ]), [], 10);
+  const snapshot = (summary: typeof first) => checkpointHandoff(renderLedger([], "manual", "tail", 12000, summary).text)!.items;
+  const checks = snapshot(first).filter((row) => row.checkStatus);
+  assert.deepEqual(checks.map((item) => [item.entryId, item.checkStatus]), [
+    ["left", "failed"], ["right", "passed"], ["lint", "passed"], ["cancel", "cancelled"], ["unknown", "unknown"],
+  ]);
+  assert.equal(checks[0].command, checks[1].command);
+  const second = buildHandoff(recordsFromEntries([check("retry", command, 0)]), first.evidence, 10);
+  assert.deepEqual(snapshot(second).filter((item) => item.checkStatus).map((item) => item.entryId), ["right", "lint", "unknown", "retry"]);
+});
+
+test("只按工具实际结果交接改动和任务快照；失败、替换、清空及计划裁剪均不伪造状态", () => {
+  const tasks = ["completed", "in_progress", "pending"].map((status, i) => ({ key: "task-" + i, subject: "工作" + i, status }));
+  const call = entry("call", { role: "assistant", content: [
+    { type: "toolCall", id: "edit", name: "edit", arguments: { path: "src/a.ts", edits: ["不可交接的参数"] } },
+    { type: "toolCall", id: "write", name: "write", arguments: { path: "src/b.ts" } },
+    { type: "toolCall", id: "check", name: "bash", arguments: { command: "npm run lint" } },
+  ] });
+  const rows = recordsFromEntries([
+    user("goal", "按计划修改"), check("passed", "npm test", 0), call,
+    entry("edit", { role: "toolResult", toolCallId: "edit", toolName: "edit", isError: false, content: "修改完成" }),
+    entry("write", { role: "toolResult", toolCallId: "write", toolName: "write", isError: true, content: "写入失败" }),
+    entry("lint", { role: "toolResult", toolCallId: "check", toolName: "bash", isError: false, structuredContent: { exit_code: 0 }, content: "完成" }),
+    plan("old", []), plan("current", tasks), plan("failed", [], true), plan("malformed", [{ ...tasks[0], status: "ignored" }]),
+    entry("claim", { role: "assistant", content: "已经完成所有工作" }),
+  ]);
+  const snapshot = buildHandoff(rows, [], 80);
+  const render = (summary: typeof snapshot, limit = 3000) => checkpointHandoff(renderLedger([], "threshold", "tail", limit, summary).text)!.items;
+  const items = render(snapshot);
+  assert.deepEqual(items.filter((item) => item.tasks).map((item) => [item.entryId, item.tasks]), [["current", tasks]]);
+  assert.deepEqual(items.filter((item) => item.modifiedBy).map((item) => item.files), [["src/a.ts"]]);
+  assert.deepEqual(items.filter((item) => item.checkStatus).map((item) => [item.entryId, item.exitCode, item.needsRecheck]),
+    [["passed", 0, true], ["lint", 0, undefined]]);
+  assert.doesNotMatch(JSON.stringify(items), /不可交接的参数|已经完成所有工作/);
+  const cleared = buildHandoff(recordsFromEntries([plan("cleared", [])]), snapshot.evidence, 80);
+  assert.deepEqual(render(cleared).filter((item) => item.tasks).map((item) => item.tasks), [[]]);
+  const edited = plan("edited", tasks);
+  const projected = recordsFromProjectedEntries([{ sourceEntry: edited, messages: [{ ...edited.message, content: "替换后的内容" }] }]);
+  assert.doesNotMatch(JSON.stringify(buildHandoff(projected, [], 10).evidence), /工作0/);
+  const many = Array.from({ length: 48 }, (_, i) => ({ key: "t" + i, subject: "剩余任务" + i, status: i === 47 ? "in_progress" : "pending" }));
+  const [limited] = render(buildHandoff(recordsFromEntries([plan("many", many)]), [], 10), 800);
+  assert.ok(limited.tasks?.some((item) => item.key === "t47"));
+  assert.equal(limited.omittedTasks, 48 - limited.tasks!.length);
+});
