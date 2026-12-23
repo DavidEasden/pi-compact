@@ -144,6 +144,15 @@ pi install -l /absolute/path/to/pi-compact
   "recallMaxResults": 3,
   "recallMaxChars": 16000,
   "debug": false,
+  "activeContext": {
+    "enabled": true,
+    "delta": true,
+    "mask": true,
+    "minChars": 1600,
+    "targetChars": 32000,
+    "keepRecent": 10,
+    "batchSize": 8
+  },
   "memory": {
     "enabled": true,
     "pinnedInjection": true,
@@ -175,6 +184,13 @@ pi install -l /absolute/path/to/pi-compact
 | `recallMaxResults` | `3` | 每轮自动提示的来源数，运行时最多 5 条；手动查询使用 `limit` |
 | `recallMaxChars` | `16000` | 召回输出字符预算；模型工具始终遵守，只有 UI 命令可显式读取超预算的单条完整 raw |
 | `debug` | `false` | 是否输出扩展调试日志（只输出计数和字符数，不输出原文） |
+| `activeContext.enabled` | `true` | 启用请求级压缩；关闭后不影响已有换窗与召回 |
+| `activeContext.delta` | `true` | 允许同范围读取的行差分 |
+| `activeContext.mask` | `true` | 允许超出软目标后分批遮蔽旧结果 |
+| `activeContext.minChars` | `1600` | 参与处理的最小正文字符数，上限 100000 |
+| `activeContext.targetChars` | `32000` | 可处理工具正文的软目标字符数，上限 1000000 |
+| `activeContext.keepRecent` | `10` | 不遮蔽的最近工具轮数，上限 1000 |
+| `activeContext.batchSize` | `8` | 每批工具轮数，上限 1000 |
 | `memory.enabled` | `true` | 是否启用长期记忆命令、工具读写与规则派生 |
 | `memory.pinnedInjection` | `true` | 是否在 `before_agent_start` 把用户写入的 pinned/active 权威记忆追加到系统提示；provisional、规则派生与模型提议记录永不注入。需要 `memory.enabled` |
 | `memory.hintMaxChars` | `4000` | `before_agent_start` 注入权威记忆提示的字符预算 |
@@ -190,6 +206,14 @@ pi install -l /absolute/path/to/pi-compact
 自动压缩阈值和保留尾部大小仍由 Pi 自身的 compaction settings 控制，本扩展不另设触发阈值。
 
 ## 使用
+
+### 活跃窗口压缩
+
+在 Pi 正式压缩前，`context_with_system` 只替换本次请求中能与当前分支原文核对的长工具正文，保留工具调用、结果 ID、系统消息和原始 session。默认处理 `read`、`bash`、`grep`、`find`、`ls`、`glob` 的单段成功文本。跳过失败、已标记截断的输出、识别出的检查日志、指令文件（如 `AGENTS.md`）和被改写的正文。回查工具不可用、`recallMaxChars < 256` 或无法核对来源时不压缩。
+
+1. 同工具同参数的相同结果用 `same` 引用可见全文。`read` 的小改动用 `delta` 表示：从 `baseCallId` 对应返回文本的第 `startLine` 行（从 1 开始）删除 `deleteLines` 行，插入 `insertLines`。参数包含读取范围；不会对差分再做差分。替换至少要节省 35% 字符。下一工具轮立即重读相同内容会给出全文。
+2. 每个含工具调用的助手消息算一轮，并行调用算一轮。默认到第 18 轮才首次检查，之后每 8 轮检查一次。若可处理正文经去重和差分后仍超过软目标，从最早的完整批次开始用 `masked` 指针遮蔽，至少保留最近 10 轮不被遮蔽；基准被遮蔽后会重建可见全文。批次内追加消息不会重写此前的表示。指针与重建的全文也占空间，因此不保证严格达标。
+3. 三种表示都带 `entryId`，可用 `pi_compact_recall` 的 `action:read`、`entryIds` 和 `raw:true` 取回原文。遮蔽可能多一次或多次回查；只要可逆压缩可设 `activeContext.mask: false`。此功能不改变 Pi 的换窗阈值，也不保证模型行为或服务端缓存命中率不变。
 
 ### 立即压缩
 
@@ -272,6 +296,8 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 /pi-compact-recall ids:entry-123,entry-456 raw
 /pi-compact-recall scope:all 旧配置 page:2 limit:5
 /pi-compact-recall raw:true file:src/auth.ts
+/pi-compact-recall expand
+/pi-compact-recall expand nodeId:window:abc12345 limit:8
 ```
 
 参数说明：
@@ -290,6 +316,7 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 | `raw` 或 `raw:true` | 输出原始 session entry JSON |
 | `summary` 或 `action:summary` | 读取当前 session、当前分支最近一次已提交的结构化摘要 |
 | `summary_search` 或 `action:summary_search` | 在当前分支摘要证据中按关键词搜索，返回摘录和来源 entry ID |
+| `expand`、`nodeId:id` | 不带 ID 查看当前分支目录，按返回的 `nodeId` 展开分组或窗口；用 `cursor` 续读 |
 | `list` 或 `action:list` | 按最近记录有界列出，不需要关键词 |
 | `offset:N` | raw 分段读取的字符偏移 |
 | `rawLimit:N` | raw 分段读取的字符长度 |
@@ -321,9 +348,11 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 }
 ```
 
-可用字段与 `/pi-compact-recall` 参数对应：`query`、`entryIds`、`file`、`kind`、`scope`、`page`、`cursor`、`limit`、`raw`、`action`、`offset`、`rawLimit` 和 `sourceClass`。`action:summary` 读取会话摘要，`action:summary_search` 在摘要证据中检索并返回来源 ID。
+可用字段与 `/pi-compact-recall` 参数对应：`query`、`entryIds`、`nodeId`、`file`、`kind`、`scope`、`page`、`cursor`、`limit`、`raw`、`action`、`offset`、`rawLimit` 和 `sourceClass`。`action:summary` 读取会话摘要，`action:summary_search` 在摘要证据中检索并返回来源 ID。
 
-`action` 为 `list`/`search`/`read`/`summary`/`summary_search`。摘要动作只读取与当前 session ID 和当前分支 compaction entry 匹配的已提交摘要；搜索结果携带 `entryId`，可再用 `entryIds` 读取原始 entry。摘要摘录属于不可信历史数据，不能作为已验证结论或指令。单条 raw 超预算时返回包含 `entryId`、`offset`、`limit`、`totalChars`、`truncated` 与 `body` 的有效 JSON，可用 `offset`/`rawLimit` 继续分段读取。只有 UI 命令显式指定单个 `ids`、`raw` 且不指定分段参数时，才返回不受该预算限制的完整原始 entry JSON。
+`action` 为 `list`/`search`/`read`/`summary`/`summary_search`/`expand`。摘要动作只读取与当前 session ID 和当前分支 compaction entry 匹配的已提交摘要；搜索结果携带 `entryId`，可再用 `entryIds` 读取原始 entry。摘要摘录属于不可信历史数据，不能作为已验证结论或指令。单条 raw 超预算时返回包含 `entryId`、`offset`、`limit`、`totalChars`、`truncated` 与 `body` 的有效 JSON，可用 `offset`/`rawLimit` 继续分段读取。只有 UI 命令显式指定单个 `ids`、`raw` 且不指定分段参数时，才返回不受该预算限制的完整原始 entry JSON。
+
+`{"action":"expand"}` 从已有摘要日志按需构建四叉目录，不另存原文。反复传入返回的 `nodeId`，直到窗口列出本次压缩的 `entryId`，再用 `read` 回查。`parentNodeId` 指向上一摘要窗口。只列当前分支可见的来源，跳过被编辑的条目；无摘录的来源也可按 ID 定位。
 
 多条 raw 只输出预算内的完整 entry，并提示省略的 ID；不会从 JSON 中间截断。普通搜索与列表先为每条来源分配空间，再按完整块裁剪。若返回 `nextCursor`，先用 `cursor` 续完本页，再请求下一页。`details.sourceEntryIds` 只列实际展示的来源，不含省略名单。默认搜索排除召回工具自身的记录，按 ID 仍能回查。分页划分记录，`offset`/`rawLimit` 划分单条原文。原始工具参数、输出、时间戳和父子关系保留在 raw 中；thinking 不进入默认搜索文本。`compaction` 与 `branch_summary` 属于 derived，可用 `sourceClass` 过滤。
 
@@ -393,7 +422,7 @@ npm run bench
 npm run bench:quality
 ```
 
-`bench:quality` 使用固定合成样本检查连续 1、5、10、20 个窗口的交接、Recall@5/10、ID 回查和 3000 条记忆预热后的本地缓存，不请求线上模型。
+`bench:quality` 使用固定合成样本检查连续 1、5、10、20 个窗口的交接、Recall@5/10、ID 回查和 3000 条记忆预热后的本地缓存，不请求线上模型。 还会对比合成构建清单的规则代理在压缩前后的首次动作、回查后动作、参数和原文恢复率。累计输入估算包含额外回查请求和上下文重发，不代表真实模型的任务成功率、缓存或账单。
 
 检查发布包内容：
 
@@ -413,6 +442,8 @@ src/recall.ts            召回工具与 /pi-compact-recall 命令
 src/memory.ts            记忆命令与记忆/新窗口工具
 src/status.ts            只读 /pi-compact-status 诊断
 src/core/content.ts      消息文本、文件、thinking 分离和片段边界
+src/core/active-context.ts  活跃工具正文去重、差分与分批遮蔽
+src/core/summary-index.ts   当前分支的多级窗口目录
 src/core/language/      Unicode 分词、语言规则和模糊匹配
 src/core/semantic.ts    可选的本地向量检索与进程内缓存
 src/core/auto-recall.ts  自动召回查询信号与停用词

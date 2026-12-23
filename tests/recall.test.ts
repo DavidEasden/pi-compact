@@ -256,6 +256,16 @@ test("pi_compact_recall 可读写入当前 session 的摘要并按关键词搜�
     assert.deepEqual(hits.details.sourceEntryIds, ["summary-u1"]);
     assert.match(hits.content[0].text, /summary-u1/);
     assert.match(parseCommand("summary_search token").query ?? "", /token/);
+    const expand = parseCommand("expand nodeId:group:1:cp1:cp4 cursor:2");
+    assert.equal(expand.nodeId, "group:1:cp1:cp4");
+    assert.equal(expand.action, "expand");
+    assert.equal(expand.cursor, 2);
+    const directory = (sessionManager: object) => tool.execute("index", parseCommand("action:expand"), undefined, undefined, { cwd, sessionManager });
+    const index = await directory(ctx.sessionManager);
+    assert.equal(index.details.source, "session-index");
+    assert.equal(JSON.parse(index.content[0].text).items[0].nodeId, "window:summary-cp-a");
+    assert.equal((await directory({ ...ctx.sessionManager, getSessionId: () => "other" })).details.count, 0);
+    assert.equal((await directory({ ...ctx.sessionManager, getBranch: () => [] })).details.count, 0);
     const otherSession = await tool.execute("call-other", { action: "summary" }, new AbortController().signal, undefined, {
       ...ctx,
       sessionManager: { ...ctx.sessionManager, getSessionId: () => "summary-session-b" },

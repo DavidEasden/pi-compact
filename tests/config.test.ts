@@ -26,14 +26,17 @@ test("项目配置按字段覆盖全局配置并合并嵌套对象", () => {
     writeFileSync(join(home, ".pi", "agent", "pi-compact.json"), JSON.stringify({
       debug: true,
       summaryMaxChars: 5000,
+      activeContext: { delta: false, batchSize: 4 },
       memory: { hintMaxChars: 1500, enabled: false },
     }));
     process.env.HOME = home;
     process.env.USERPROFILE = home;
 
     // 项目只覆盖单个字段，不清空全局配置的其他字段。
-    writeProjectConfig(cwd, { recallMaxResults: 7, memory: { enabled: true } });
+    writeProjectConfig(cwd, { recallMaxResults: 7, memory: { enabled: true },
+      activeContext: { mask: false, batchSize: 0, delta: "yes", minChars: 999999, keepRecent: 3 } });
     const config = loadConfig(cwd);
+    assert.deepEqual(config.activeContext, { enabled: true, delta: false, mask: false, minChars: 100000, targetChars: 32000, keepRecent: 3, batchSize: 4 });
     assert.equal(config.debug, true);
     assert.equal(config.summaryMaxChars, 5000);
     assert.equal(config.recallMaxResults, 7);

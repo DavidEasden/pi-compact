@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import type { ExtensionAPI, ProjectedSessionEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { configWarning, loadConfig } from "./config.ts";
 import { estimateTokensFromChars, estimateTokensFromText, toolCallIds } from "./core/content.ts";
+import { projectActiveContext } from "./core/active-context.ts";
 import { deriveFacts, planDerivedEvents } from "./core/derive.ts";
 import { buildHandoff, supplementalEvidence } from "./core/handoff.ts";
 import { buildDetails, checkpointHandoff, renderLedger } from "./core/ledger.ts";
@@ -379,6 +380,27 @@ const fallbackCheckpoint = (reason: string, keptEntryId: string, tokensBefore: n
 });
 
 export const registerHooks = (pi: ExtensionAPI): void => {
+  // 只替换本次请求的工具文本，不改系统消息、工具声明或原始会话。
+  pi.on("context_with_system", (event, ctx) => {
+    const config = loadConfig(ctx.cwd);
+    // 预算太小时，连单条原文的分段元数据也未必放得下。
+    if (!config.enabled || !config.activeContext.enabled || config.recallMaxChars < 256
+      || !event.messages.some((message) => message.role === "toolResult")) return;
+    try {
+      if (!pi.getActiveTools().includes("pi_compact_recall")) return;
+      const branch = ctx.sessionManager.getBranch();
+      if (!Array.isArray(branch) || !branch.length) return;
+      const projection = buildSessionProjection(branch);
+      const result = projectActiveContext(event.messages, projection.entries, config.activeContext);
+      if (result.messages === event.messages) return;
+      if (config.debug) console.log(`[pi-compact] active-context: ${JSON.stringify(result.stats)}`);
+      return { messages: result.messages };
+    } catch {
+      // 投影不可用时保留原文。
+      if (config.debug) console.log("[pi-compact] active-context: 无法核对来源，保留原文");
+    }
+  });
+
   // before_agent_start 追加静态压缩指针、带来源的 session 摘录索引，以及用户写入的权威记忆。
   pi.on("before_provider_request", (event: any, ctx: any) => {
     const config = loadConfig(ctx.cwd);

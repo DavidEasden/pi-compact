@@ -3,6 +3,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { DEFAULT_CONFIG } from "../src/config.ts";
+import { projectActiveContext } from "../src/core/active-context.ts";
+import { estimateTokensFromText } from "../src/core/content.ts";
 import { registerHooks } from "../src/hooks.ts";
 import { formatRecallOutput } from "../src/recall.ts";
 import { buildHandoff } from "../src/core/handoff.ts";
@@ -67,6 +71,83 @@ for (let window = 1; window <= 20; window++) {
   assert.ok(top5 >= queries.length * 0.9 && top10 >= queries.length * 0.95);
   assert.equal(exact, queries.length);
 }
+
+// 同一套离线规则从可见的构建清单决定下一步：定位阻塞位置或运行对应测试。
+// 逐轮比较实际参数；回查时计入新增调用、结果及再次发送的完整上下文，不模拟缓存折扣。
+const decide = (text) => {
+  const { ready, source, line, suite } = JSON.parse(text);
+  return ready ? { name: "bash", arguments: { command: "npm test -- " + suite + " --no-cache" } }
+    : { name: "read", arguments: { path: source, offset: line, limit: 40 } };
+};
+const trace = [user("task", "按清单定位阻塞行，通过后用 --no-cache 验证指定测试。")];
+const tokens = (messages) => estimateTokensFromText(JSON.stringify(messages));
+let baseline = 0, projected = 0, replay = 0, direct = 0, matched = 0, samples = 0;
+const probe = (path) => {
+  const messages = trace.map((row) => row.message);
+  const entries = trace.map((sourceEntry) => ({ sourceEntry, messages: [sourceEntry.message] }));
+  const out = projectActiveContext(messages, entries, DEFAULT_CONFIG.activeContext);
+  const original = (id) => {
+    const hit = recordsForEntryIds(indexedBranch(trace, trace), [id]);
+    const raw = formatRecallOutput(hit, true, DEFAULT_CONFIG.recallMaxChars, false);
+    assert.equal(raw.truncated, false);
+    return raw.text;
+  };
+  const result = (context, id) => context.find((m) => m.toolCallId === id).content[0].text;
+  const id = messages.findLast((m) => m.role === "assistant" && m.content[0].arguments.path === path).content[0].id;
+  const expected = decide(result(messages, id));
+  let text = result(out.messages, id);
+  const marker = JSON.parse(text);
+  const needsRecall = marker.kind === "masked";
+  if (needsRecall) {
+    const call = { type: "toolCall", name: "pi_compact_recall", id: "recall", arguments: { action: "read", entryIds: [marker.entryId], raw: true } };
+    const raw = original(marker.entryId);
+    replay += tokens([...out.messages, { role: "assistant", content: [call] },
+      { role: "toolResult", toolName: call.name, toolCallId: call.id, content: [{ type: "text", text: raw }], isError: false }]);
+    text = JSON.parse(raw).message.content[0].text;
+  } else if (marker.kind === "same" || marker.kind === "delta") {
+    const lines = result(out.messages, marker.baseCallId).split("\n");
+    if (marker.kind === "delta") lines.splice(marker.startLine - 1, marker.deleteLines, ...marker.insertLines);
+    text = lines.join("\n");
+  }
+  const actual = decide(text);
+  samples++;
+  if (isDeepStrictEqual(actual, expected)) {
+    matched++;
+    if (!needsRecall) direct++;
+  }
+  assert.equal(text, result(messages, id));
+  baseline += tokens(messages);
+  projected += tokens(out.messages);
+  return { out, original };
+};
+for (let i = 0; i < 10; i++) {
+  const path = "reports/module-" + i + ".json";
+  const modules = Array.from({ length: 125 }, (_, n) => "src/module-" + i + "/part-" + n + ".ts");
+  for (const ready of [false, false, true]) {
+    const id = "r" + trace.length;
+    const text = JSON.stringify({ source: modules[i], line: 37 + i, ready, suite: "tests/module-" + i + ".test.ts", modules }, null, 2);
+    trace.push(entry("call-" + id, { role: "assistant", content: [{ type: "toolCall", name: "read", id, arguments: { path } }] }),
+      entry("result-" + id, { role: "toolResult", toolName: "read", toolCallId: id, isError: false, content: [{ type: "text", text }] }));
+    probe(path);
+  }
+}
+trace.push(user("older", "按 reports/module-0.json 最后记录的状态继续。"));
+const { out, original } = probe("reports/module-0.json");
+const { same, delta, masked } = out.stats;
+assert.ok(same && delta && masked && replay > 0);
+let restored = 0;
+for (const [i, message] of out.messages.entries()) {
+  if (message === trace[i].message) continue;
+  const { entryId } = JSON.parse(message.content[0].text);
+  assert.deepEqual(JSON.parse(original(entryId)), trace[i]);
+  restored++;
+}
+assert.equal(restored, same + delta + masked);
+console.log(`合成清单（规则代理）：首次动作一致=${direct}/${samples} 允许回查后=${matched}/${samples} 末轮原文恢复=${restored}/${same + delta + masked}（去重=${same} 差分=${delta} 遮蔽=${masked}）`);
+console.log(`累计输入估算 token：原始=${baseline} 压缩=${projected} 回查及重发=${replay} 净降幅=${((1 - (projected + replay) / baseline) * 100).toFixed(1)}%`);
+assert.ok(direct / samples >= 0.95);
+assert.equal(matched, samples);
+assert.ok(projected + replay < baseline);
 
 const cwd = mkdtempSync(join(tmpdir(), "pi-compact-quality-"));
 try {

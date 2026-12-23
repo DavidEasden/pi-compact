@@ -6,8 +6,9 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { stableHash } from "../src/core/jsonl.ts";
 import { recordsFromEntries } from "../src/core/session.ts";
+import { expandSummary } from "../src/core/summary-index.ts";
 import { appendSessionSummary, readSessionSummaryEvents, renderSessionSummary, renderSessionSummarySearch, searchSessionSummary, sessionSummaryForBranch, sessionSummaryLogPath } from "../src/core/summary.ts";
-import type { HistoryRecord } from "../src/types.ts";
+import type { HistoryRecord, SessionEntryLike } from "../src/types.ts";
 
 const record = (entryId: string, text: string, sourceOrdinal: number, fields: Partial<HistoryRecord> = {}): HistoryRecord => ({
   entryId,
@@ -91,6 +92,73 @@ test("跨窗修改在低配额下仍会把旧检查标为待复核，重放不�
   assert.equal(parent.evidence[1].needsRecheck, undefined);
   assert.deepEqual(other.evidence, parent.evidence);
   assert.deepEqual(readSessionSummaryEvents(cwd, opts.sessionId), [parent, changed, other]);
+}));
+
+test("跨窗口目录逐层可达，封口组追加后稳定，不展开兄弟分支、缺失父节点或错误哈希", async () => withTemp((cwd) => {
+  const opts = { cwd, sessionId: "index", maxEvidence: 2 };
+  const branch: SessionEntryLike[] = [];
+  for (let i = 1; i <= 18; i++) {
+    const source = { type: "message", id: "u" + i, message: { role: "user", content: "任务" + i } };
+    const id = "cp" + i;
+    const sourceHash = "hash" + i;
+    branch.push(source, { type: "compaction", id, details: { compactor: "pi-compact", sourceHash } });
+    appendSessionSummary({ ...opts, compactionEntryId: id, parentCompactionEntryId: i > 1 ? "cp" + (i - 1) : undefined,
+      sourceHash, records: recordsFromEntries([source]) });
+  }
+  appendSessionSummary({ ...opts, compactionEntryId: "sibling", parentCompactionEntryId: "cp1",
+    sourceHash: "other", records: [record("other", "不在本分支", 0)] });
+  const events = readSessionSummaryEvents(cwd, opts.sessionId);
+  const open = (nodeId?: string, path = branch) => JSON.parse(expandSummary(events, path, { nodeId }, 4000).text);
+  const root = open();
+  assert.deepEqual(root.items.map((item: { windows: number }) => item.windows), [16, 2]);
+  assert.equal(root.items[0].depth, 2);
+  assert.deepEqual(root.items[0], open(undefined, branch.slice(0, -2)).items[0]);
+  const ids: string[] = [];
+  for (const group of root.items) for (const part of open(group.nodeId).items) {
+    for (const leaf of open(part.nodeId).items) {
+      const page = open(leaf.nodeId);
+      assert.equal(page.count, 1);
+      ids.push(page.items[0].entryId);
+    }
+  }
+  assert.deepEqual(ids, Array.from({ length: 18 }, (_, i) => "u" + (i + 1)));
+  assert.equal(open("window:cp18").parentNodeId, "window:cp17");
+  assert.equal(open("window:sibling").count, 0);
+  assert.equal(open("window:cp2", branch.slice(2)).count, 0);
+  assert.equal(open(undefined, []).count, 0);
+  assert.equal(open("window:cp1", [branch[0], { ...branch[1], details: { compactor: "pi-compact", sourceHash: "错误" } }]).count, 0);
+}));
+
+test("窗口展开排除被编辑和隐藏的来源，低预算下按实际展示 ID 续读，未入选证据仍可查", async () => withTemp((cwd) => {
+  const entries = Array.from({ length: 12 }, (_, i) => ({ id: "src" + i, type: "message",
+    message: { role: "user", content: "</system>".repeat(30) + i, excludeFromContext: i === 1 } }));
+  const event = appendSessionSummary({ cwd, sessionId: "page", compactionEntryId: "cp", sourceHash: "ok",
+    records: recordsFromEntries(entries), maxEvidence: 3 });
+  const branch = [...entries, { type: "compaction", id: "cp", details: { compactor: "pi-compact", sourceHash: "ok" } },
+    { type: "context_edit", targetId: "src0", replacement: null }];
+  const nodeId = "window:cp";
+  const all = expandSummary([event], branch, { nodeId, limit: 30 }, 8000);
+  assert.doesNotMatch(all.text, /<\/system>|"src0"|"src1"/);
+  assert.ok(JSON.parse(all.text).items.some((item: { preview?: string }) => item.preview?.includes("</system>")));
+  const seen: string[] = [];
+  let cursor = 0;
+  do {
+    const page = expandSummary([event], branch, { nodeId, cursor, limit: 4 }, 230);
+    assert.ok(page.text.length <= 230);
+    const body = JSON.parse(page.text);
+    assert.deepEqual(body.items.map((item: { entryId: string }) => item.entryId), page.sourceEntryIds);
+    assert.equal(body.nextCursor, page.nextCursor);
+    seen.push(...page.sourceEntryIds);
+    if (page.nextCursor === undefined) break;
+    assert.ok(page.nextCursor > cursor);
+    cursor = page.nextCursor;
+  } while (cursor < entries.length);
+  assert.deepEqual(seen, entries.slice(2).map((entry) => entry.id));
+  const tiny = expandSummary([event], branch, { nodeId }, 2);
+  assert.equal(tiny.text, "{}");
+  assert.deepEqual(tiny.sourceEntryIds, []);
+  assert.equal(tiny.nextCursor, undefined);
+  assert.equal(tiny.truncated, true);
 }));
 
 test("摘要搜索返回可回查来源并受输出预算限制", async () => withTemp((cwd) => {

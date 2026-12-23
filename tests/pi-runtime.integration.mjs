@@ -362,6 +362,74 @@ test("Pi SDK：成功后提交窗口，重复事件去重，摘要相同也绑�
   } finally { h.close(); }
 });
 
+test("Pi SDK：同轮真实工具循环可去重，禁用回查或预算不足时保留正文", async () => {
+  const text = "未改动的内容\n".repeat(400);
+  for (const mode of ["active", "no-recall", "tiny", "disabled"]) {
+    const h = await createHarness({
+      config: { recallMaxChars: mode === "tiny" ? 100 : 16000, activeContext: { enabled: mode !== "disabled" } },
+      customTools: [{ name: "read", label: "读取文件", description: "读取测试数据",
+        parameters: { type: "object", properties: { path: { type: "string" } } },
+        async execute() { return { content: [{ type: "text", text }], details: {} }; },
+      }],
+    });
+    try {
+      if (mode === "no-recall") h.session.setActiveToolsByName(["read"]);
+      const read = () => assistant(toolCall("read", { path: "src/parser.ts" }), { stopReason: "toolUse" });
+      let sent;
+      h.queue(read(), read(), async (context) => {
+        sent = context.messages.filter((m) => m.role === "toolResult").map((m) => m.content[0].text);
+        return assistant("已读");
+      });
+      await h.session.prompt("读取两次");
+      assert.equal(sent.length, 2);
+      assert.equal(sent[0], text);
+      if (mode === "active") assert.equal(JSON.parse(sent[1]).kind, "same");
+      else assert.equal(sent[1], text);
+      assert.deepEqual(h.session.messages.filter((m) => m.role === "toolResult").map((m) => m.content[0].text), [text, text]);
+      assert.deepEqual(h.errors, []);
+    } finally { h.close(); }
+  }
+});
+
+test("Pi SDK：仅本次 provider 请求压缩工具正文，保留原文、编辑与窗口索引", async () => {
+  const h = await createHarness({ persistent: true, config: { activeContext: { targetChars: 1, keepRecent: 2, batchSize: 2 } } });
+  try {
+    const text = "内容一行\n".repeat(500);
+    h.sm.appendMessage(user("读取文件"));
+    const addRead = (id, content) => {
+      h.sm.appendMessage(assistant(toolCall("read", { path: "src/a.ts" }, { id }), { stopReason: "toolUse" }));
+      return h.sm.appendMessage({ role: "toolResult", toolCallId: id, toolName: "read", isError: false,
+        content: [{ type: "text", text: content }], timestamp: Date.now() });
+    };
+    const first = addRead("a", text);
+    const edited = addRead("b", "要撤回的正文" + text);
+    h.sm.appendContextEdit(edited, { content: "替换后" });
+    const base = addRead("c", text);
+    const last = addRead("d", text + "修改");
+    h.sync();
+    let received;
+    h.queue(async (context) => { received = structuredClone(context.messages); return assistant("已读"); });
+    await h.session.prompt("继续读取");
+    const results = received.filter((message) => message.role === "toolResult");
+    assert.deepEqual(results.map((m) => m.toolCallId), ["a", "b", "c", "d"]);
+    assert.equal(JSON.parse(results[0].content[0].text).kind, "masked");
+    assert.equal(results[1].content[0].text, "替换后");
+    assert.equal(results[2].content[0].text, text);
+    assert.equal(JSON.parse(results[3].content[0].text).baseEntryId, base);
+    assert.ok(received.some((msg) => msg.role === "system"));
+    assert.equal(h.sm.getEntry(last).message.content[0].text, text + "修改");
+    assert.equal(SessionManager.open(h.sm.getSessionFile()).getEntry(first).message.content[0].text, text);
+    await h.session.compact();
+    const recall = async (input) => JSON.parse((await h.tool("pi_compact_recall").execute("q", input, new AbortController().signal)).content[0].text);
+    const root = await recall({ action: "expand" });
+    const leaf = await recall({ action: "expand", nodeId: root.items[0].nodeId, limit: 30 });
+    assert.ok(leaf.items.some((item) => item.entryId === first));
+    assert.ok(!leaf.items.some((item) => item.entryId === edited));
+    assert.equal((await recall({ action: "read", entryIds: [first], raw: true })).message.content[0].text, text);
+    assert.deepEqual(h.errors, []);
+  } finally { h.close(); }
+});
+
 test("Pi SDK：before_provider_request 观察 provider payload，稳定前缀可跨请求比较", async () => {
   const payloads = [];
   const h = await createHarness({

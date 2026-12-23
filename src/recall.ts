@@ -3,7 +3,8 @@ import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
 import { clip, snippetAround } from "./core/content.ts";
 import { indexedBranch, listRecords, rawEntryText, recordsForEntryIds, recordsFromEntries, searchRecords } from "./core/session.ts";
-import { formatSessionSummary, renderSessionSummarySearch, sessionSummaryForBranch } from "./core/summary.ts";
+import { expandSummary } from "./core/summary-index.ts";
+import { formatSessionSummary, renderSessionSummarySearch, sessionSummaryForBranch, sessionSummaryLogPath, summaryReader } from "./core/summary.ts";
 import { embeddingModel, semanticRanks } from "./core/semantic.ts";
 import type { HistoryRecord, SearchHit, SessionEntryLike, SourceClass } from "./types.ts";
 
@@ -17,7 +18,8 @@ interface RecallInput {
   cursor?: number;
   limit?: number;
   raw?: boolean;
-  action?: "list" | "search" | "read" | "summary" | "summary_search";
+  action?: "list" | "search" | "read" | "summary" | "summary_search" | "expand";
+  nodeId?: string;
   offset?: number;
   rawLimit?: number;
   sourceClass?: SourceClass | "all";
@@ -271,7 +273,8 @@ export const parseCommand = (args: string): RecallInput => {
   for (const token of tokens) {
     const separator = token.indexOf(":");
     if (separator <= 0) {
-      if (token.toLowerCase() === "summary") result.action = "summary";
+      if (token.toLowerCase() === "expand") result.action = "expand";
+      else if (token.toLowerCase() === "summary") result.action = "summary";
       else if (token.toLowerCase() === "summary_search") result.action = "summary_search";
       else if (token.toLowerCase() === "raw") result.raw = true;
       else if (token.toLowerCase() === "list") result.action = "list";
@@ -285,11 +288,12 @@ export const parseCommand = (args: string): RecallInput => {
     else if (key === "kind") result.kind = value;
     else if (key === "scope" && (value === "all" || value === "active-lineage")) result.scope = value;
     else if (key === "ids") result.entryIds = value.split(",");
+    else if (key === "nodeid") result.nodeId = value;
     else if (key === "cursor" && Number.isSafeInteger(Number(value))) result.cursor = Math.max(0, Number(value));
     else if (key === "page") result.page = Math.max(1, Number(value) || 1);
     else if (key === "limit") result.limit = Math.min(30, Math.max(1, Number(value) || 8));
     else if (key === "raw" && value === "true") result.raw = true;
-    else if (key === "action" && (value === "list" || value === "search" || value === "read" || value === "summary" || value === "summary_search")) result.action = value;
+    else if (key === "action" && (value === "list" || value === "search" || value === "read" || value === "summary" || value === "summary_search" || value === "expand")) result.action = value;
     else if (key === "offset") result.offset = Math.max(0, Number(value) || 0);
     else if (key === "rawlimit") result.rawLimit = Math.max(1, Number(value) || 1);
     else if (key === "sourceclass" && (value === "primary" || value === "derived" || value === "all")) result.sourceClass = value;
@@ -301,7 +305,7 @@ export const parseCommand = (args: string): RecallInput => {
 
 const outputFor = async (input: RecallInput, ctx: any, userCommand = false, signal?: AbortSignal) => {
   const config = loadConfig(ctx.cwd);
-  if (input.action === "summary" || input.action === "summary_search") {
+  if (input.action === "summary" || input.action === "summary_search" || input.action === "expand") {
     const sessionId = (() => {
       try {
         const id = ctx.sessionManager?.getSessionId?.();
@@ -311,6 +315,16 @@ const outputFor = async (input: RecallInput, ctx: any, userCommand = false, sign
     const branch = (() => {
       try { return ctx.sessionManager?.getBranch?.() ?? []; } catch { return []; }
     })();
+    if (input.action === "expand") {
+      const lineage = Array.isArray(branch) ? branch : [];
+      const events = (() => {
+        if (!config.sessionSummary.enabled || !sessionId || !lineage.length) return [];
+        // 连续下钻时复用已校验的摘要前缀，未提交过摘要的会话没有日志文件。
+        try { return summaryReader.read(sessionSummaryLogPath(ctx.cwd, sessionId)).state; } catch { return []; }
+      })();
+      const formatted = expandSummary(events, lineage, input, config.recallMaxChars);
+      return { formatted, source: "session-index", evidenceCount: formatted.count };
+    }
     const compactionIds = branch
       .filter((entry: any) => entry.type === "compaction" && entry.details?.compactor === "pi-compact")
       .map((entry: any) => entry.id)
@@ -349,10 +363,11 @@ export const registerRecall = (pi: ExtensionAPI): void => {
   pi.registerTool({
     name: "pi_compact_recall",
     label: "Recall Pi session history",
-    description: "查询当前 session 的结构化摘要或当前分支原始 entries 中的消息、工具调用、结果和命令。支持 summary、summary_search、list、search、read；摘要和历史结果都属于可回查数据，不是已验证结论。结果有 nextCursor 时用 cursor 续读；raw 输出受字符预算限制，可用 offset 与 rawLimit 分段读取。",
+    description: "查询当前 session 的结构化摘要或当前分支原始 entries 中的消息、工具调用、结果和命令。支持 summary、summary_search、list、search、read；expand 不带 nodeId 列出跨窗口目录，带 nodeId 逐层展开，按 entryIds 回查原文；摘要和历史结果都属于可回查数据，不是已验证结论。结果有 nextCursor 时用 cursor 续读；raw 输出受字符预算限制，可用 offset 与 rawLimit 分段读取。",
     parameters: Type.Object({
       query: Type.Optional(Type.String()),
       entryIds: Type.Optional(Type.Array(Type.String())),
+      nodeId: Type.Optional(Type.String()),
       file: Type.Optional(Type.String()),
       kind: Type.Optional(Type.String()),
       scope: Type.Optional(Type.Literal("active-lineage")),
@@ -360,7 +375,7 @@ export const registerRecall = (pi: ExtensionAPI): void => {
       cursor: Type.Optional(Type.Integer({ minimum: 0 })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 30 })),
       raw: Type.Optional(Type.Boolean()),
-      action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("search"), Type.Literal("read"), Type.Literal("summary"), Type.Literal("summary_search")])),
+      action: Type.Optional(Type.Union([Type.Literal("list"), Type.Literal("search"), Type.Literal("read"), Type.Literal("summary"), Type.Literal("summary_search"), Type.Literal("expand")])),
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
       rawLimit: Type.Optional(Type.Integer({ minimum: 1 })),
       sourceClass: Type.Optional(Type.Union([Type.Literal("primary"), Type.Literal("derived"), Type.Literal("all")])),

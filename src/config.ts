@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { AutoRecallMode, MemorySettings, PiCompactConfig, SessionSummarySettings, WindowSettings } from "./types.ts";
+import type { ActiveContextSettings, AutoRecallMode, MemorySettings, PiCompactConfig, SessionSummarySettings, WindowSettings } from "./types.ts";
 
 export const DEFAULT_CONFIG: PiCompactConfig = {
   enabled: true,
@@ -13,6 +13,7 @@ export const DEFAULT_CONFIG: PiCompactConfig = {
   recallMaxResults: 3,
   recallMaxChars: 16000,
   debug: false,
+  activeContext: { enabled: true, delta: true, mask: true, minChars: 1600, targetChars: 32_000, keepRecent: 10, batchSize: 8 },
   memory: {
     enabled: true,
     pinnedInjection: true,
@@ -67,6 +68,7 @@ interface PartialConfig {
   recallMaxResults?: number;
   recallMaxChars?: number;
   debug?: boolean;
+  activeContext?: Partial<ActiveContextSettings>;
   memory?: PartialMemorySettings;
   window?: PartialWindowSettings;
   sessionSummary?: PartialSessionSummarySettings;
@@ -86,6 +88,21 @@ const parsePartialConfig = (parsed: Record<string, unknown>): PartialConfig => {
   set("recallMaxResults", optionalPositiveInteger(parsed.recallMaxResults, 30));
   set("recallMaxChars", optionalPositiveInteger(parsed.recallMaxChars, 100_000));
   set("debug", optionalBoolean(parsed.debug));
+
+  const active = asRecord(parsed.activeContext);
+  if (active) {
+    const settings: Partial<ActiveContextSettings> = {};
+    for (const key of ["enabled", "delta", "mask"] as const) {
+      if (typeof active[key] === "boolean") settings[key] = active[key];
+    }
+    const target = optionalPositiveInteger(active.targetChars, 1_000_000);
+    if (target !== undefined) settings.targetChars = target;
+    for (const key of ["minChars", "keepRecent", "batchSize"] as const) {
+      const value = optionalPositiveInteger(active[key], key === "minChars" ? 100_000 : 1000);
+      if (value !== undefined) settings[key] = value;
+    }
+    partial.activeContext = settings;
+  }
 
   const memoryNested = asRecord(parsed.memory) ?? {};
   const memory: PartialMemorySettings = {};
@@ -173,6 +190,7 @@ export const loadConfig = (cwd: string): PiCompactConfig => {
   const globalPath = globalConfigPath();
   const merged: PiCompactConfig = {
     ...DEFAULT_CONFIG,
+    activeContext: { ...DEFAULT_CONFIG.activeContext },
     memory: { ...DEFAULT_CONFIG.memory },
     window: { ...DEFAULT_CONFIG.window },
     sessionSummary: { ...DEFAULT_CONFIG.sessionSummary },
@@ -199,6 +217,7 @@ export const loadConfig = (cwd: string): PiCompactConfig => {
     if (partial.recallMaxResults !== undefined) merged.recallMaxResults = partial.recallMaxResults;
     if (partial.recallMaxChars !== undefined) merged.recallMaxChars = partial.recallMaxChars;
     if (partial.debug !== undefined) merged.debug = partial.debug;
+    if (partial.activeContext) Object.assign(merged.activeContext, partial.activeContext);
     if (partial.memory) merged.memory = { ...merged.memory, ...partial.memory };
     if (partial.window) merged.window = { ...merged.window, ...partial.window };
     if (partial.sessionSummary) merged.sessionSummary = { ...merged.sessionSummary, ...partial.sessionSummary };

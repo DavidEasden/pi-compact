@@ -76,6 +76,8 @@ const LEGACY_CONTROL = /^(?:请?继续(?:任务)?|接着做|好(?:的)?|continue
 const CHECK_COMMAND = /(?:^|[\s/:_-])(?:test(?:s)?|build|check|typecheck|lint|pytest|vitest|jest|tsc)(?=$|[\s/:.-])/i;
 const DIAGNOSTIC = /\b(?:FAIL(?:ED)?\s+(?!0\b)|not ok\s+\d|error [A-Z]+\d+|(?:AssertionError|TypeError|SyntaxError|Error):)|(?:测试|构建|编译)失败/i;
 const CHECK_OUTPUT = /\b\d+ (?:passed|failed|failing|passing)\b|^(?:#|ℹ) (?:tests|pass|fail) \d+/im;
+export const isCheckOutput = (command: string, text: string): boolean =>
+  CHECK_COMMAND.test(command) || DIAGNOSTIC.test(text) || CHECK_OUTPUT.test(text);
 export const HISTORY_TOOL = /^pi_(?:compact_(?:recall|new_context)|memory_(?:search|read|propose|update))$/;
 
 /** 长记录为诊断/更正所在行和末尾留出空间，所有片段均可在投影原文中定位。 */
@@ -179,7 +181,7 @@ const extractEvidence = (records: HistoryRecord[]): SessionEvidence[] => {
       && isError === false && !message?.cancelled && (exitCode === undefined || exitCode === 0) ? tool : undefined;
     const shell = kind === "command" || (kind === "result" && tool === "bash");
     const verification = (kind === "result" && !!tool && CHECK_COMMAND.test(tool))
-      || (shell && ((typeof command === "string" && CHECK_COMMAND.test(command)) || DIAGNOSTIC.test(text) || CHECK_OUTPUT.test(text)));
+      || (shell && isCheckOutput(typeof command === "string" ? command : "", text));
     if (tool === "read" && !isError) text = "[read]";
     if (tasks) text = "[todo]";
     if (kind === "command" && typeof message?.output === "string") text = message.output;

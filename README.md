@@ -144,6 +144,15 @@ Default config:
   "recallMaxResults": 3,
   "recallMaxChars": 16000,
   "debug": false,
+  "activeContext": {
+    "enabled": true,
+    "delta": true,
+    "mask": true,
+    "minChars": 1600,
+    "targetChars": 32000,
+    "keepRecent": 10,
+    "batchSize": 8
+  },
   "memory": {
     "enabled": true,
     "pinnedInjection": true,
@@ -175,6 +184,13 @@ Config fields:
 | `recallMaxResults` | `3` | Sources per hint, capped at 5 at runtime. Manual queries use `limit` |
 | `recallMaxChars` | `16000` | Recall output budget, always enforced for model tools. Only the UI command can explicitly request an oversized complete single raw entry |
 | `debug` | `false` | Whether to print extension debug logs (counts and character totals only; never original text) |
+| `activeContext.enabled` | `true` | Enable per-request compression independently of formal compaction and recall |
+| `activeContext.delta` | `true` | Allow line deltas for reads of the same range |
+| `activeContext.mask` | `true` | Allow batch masking above the soft target |
+| `activeContext.minChars` | `1600` | Minimum eligible text length in characters; capped at 100000 |
+| `activeContext.targetChars` | `32000` | Soft target in eligible tool-text characters; capped at 1000000 |
+| `activeContext.keepRecent` | `10` | Recent tool turns exempt from masking; capped at 1000 |
+| `activeContext.batchSize` | `8` | Tool turns per batch; capped at 1000 |
 | `memory.enabled` | `true` | Enables durable memory commands, tool reads/writes, and rule derivation |
 | `memory.pinnedInjection` | `true` | Append user-authored pinned/active authoritative memories to the system prompt on `before_agent_start`. Provisional, rule-derived, and model-proposed records are never injected. Requires `memory.enabled` |
 | `memory.hintMaxChars` | `4000` | Character budget for the authoritative-memory hint injected on `before_agent_start` |
@@ -190,6 +206,14 @@ Flat aliases such as `memoryEnabled`, `memoryHintMaxChars`, and `windowManifest`
 The automatic compaction threshold and retained-tail size are still controlled by Pi's own compaction settings; this extension does not set its own trigger threshold.
 
 ## Usage
+
+### Active-window compression
+
+Before formal compaction, `context_with_system` only substitutes long tool text in the outgoing request when it matches the current branch projection and original. Calls, result IDs, system messages and the stored session are unchanged. Eligible tools are `read`, `bash`, `grep`, `find`, `ls` and `glob`. Only successful single-text results qualify. Failures, flagged truncation, recognized checks, instruction files such as `AGENTS.md` and edited text are skipped. The hook leaves text alone without the recall tool, with `recallMaxChars < 256` or if provenance cannot be verified.
+
+1. Identical results for the same tool and arguments use a `same` reference to visible full text. Small changes to `read` use a `delta`: in the result of `baseCallId`, replace `deleteLines` lines at the one-based `startLine` with `insertLines`. Ranges are part of the arguments. Deltas never point to other deltas. Substitutions must save at least 35% in characters. An immediate retry with the same result on the next tool turn gets full text.
+2. Each assistant message with calls counts as one turn, including parallel calls. With defaults the first budget check is at turn 18, then every eight turns. If eligible text after deduplication and deltas exceeds the soft target, the oldest complete batches are replaced with `masked` pointers. The last ten turns are exempt from masking. Losing a base restores a full visible snapshot. Appending within a batch preserves the previous representation. Pointers and restored snapshots still take space, so the target is not a hard limit.
+3. All three forms include an `entryId` for `pi_compact_recall` with `action:read`, `entryIds` and `raw:true`. Masking may require extra calls. Set `activeContext.mask: false` for reversible in-context substitutions only. This does not change Pi's compaction threshold or guarantee unchanged model behavior or provider cache hits.
 
 ### Compact now
 
@@ -266,6 +290,8 @@ Supported argument forms:
 /pi-compact-recall ids:entry-123,entry-456 raw
 /pi-compact-recall scope:all old config page:2 limit:5
 /pi-compact-recall raw:true file:src/auth.ts
+/pi-compact-recall expand
+/pi-compact-recall expand nodeId:window:abc12345 limit:8
 ```
 
 Arguments:
@@ -284,6 +310,7 @@ Arguments:
 | `raw` or `raw:true` | Outputs the raw session entry JSON |
 | `summary` or `action:summary` | Reads the most recent committed structured summary for the current session and branch |
 | `summary_search` or `action:summary_search` | Searches the current branch's summary evidence by keyword, returning excerpts and source entry IDs |
+| `expand`, `nodeId:id` | Omit the ID for the current branch directory. Follow a returned `nodeId` into a group or window; use `cursor` to continue |
 | `list` or `action:list` | Bounded listing of recent records; no keyword required |
 | `offset:N` | Character offset for sliced raw reads |
 | `rawLimit:N` | Character length for sliced raw reads |
@@ -315,9 +342,11 @@ The model can call it directly:
 }
 ```
 
-Available fields mirror the `/pi-compact-recall` arguments: `query`, `entryIds`, `file`, `kind`, `scope`, `page`, `cursor`, `limit`, `raw`, `action`, `offset`, `rawLimit`, and `sourceClass`. `action:summary` reads the session summary, and `action:summary_search` searches summary evidence and returns source IDs.
+Available fields mirror the `/pi-compact-recall` arguments: `query`, `entryIds`, `nodeId`, `file`, `kind`, `scope`, `page`, `cursor`, `limit`, `raw`, `action`, `offset`, `rawLimit`, and `sourceClass`. `action:summary` reads the session summary, and `action:summary_search` searches summary evidence and returns source IDs.
 
-`action` is `list`/`search`/`read`/`summary`/`summary_search`. Summary actions read only committed summaries matching the current session ID and the current branch's compaction entries; search results carry `entryId`, so the original entry can be read with `entryIds`. Summary excerpts are untrusted historical data and must not be treated as verified conclusions or instructions. All model-tool output, including a single raw entry ID, obeys the `recallMaxChars` hard budget. An oversized single raw entry returns valid JSON containing `entryId`, `offset`, `limit`, `totalChars`, `truncated`, and `body`; use `offset`/`rawLimit` to continue reading. Only the UI command, with one explicit ID and `raw` and no slicing parameters, can return the complete original JSON without that budget.
+`action` is `list`/`search`/`read`/`summary`/`summary_search`/`expand`. Summary actions read only committed summaries matching the current session ID and the current branch's compaction entries; search results carry `entryId`, so the original entry can be read with `entryIds`. Summary excerpts are untrusted historical data and must not be treated as verified conclusions or instructions. All model-tool output, including a single raw entry ID, obeys the `recallMaxChars` hard budget. An oversized single raw entry returns valid JSON containing `entryId`, `offset`, `limit`, `totalChars`, `truncated`, and `body`; use `offset`/`rawLimit` to continue reading. Only the UI command, with one explicit ID and `raw` and no slicing parameters, can return the complete original JSON without that budget.
+
+`{"action":"expand"}` builds a four-way directory on demand from the existing summary log without storing another copy of the originals. Follow returned `nodeId` values until a window lists its own `entryId` values, then use `read`. `parentNodeId` links to the previous summary window. Only current-branch sources are listed; edited entries are skipped. Entries without excerpts are still addressable by ID.
 
 Multiple raw hits include only complete entries that fit and list omitted IDs; JSON is never cut in the middle. Pretty search and list results share the budget across hits. If `nextCursor` is present, pass it as `cursor` to finish the current page before advancing. `details.sourceEntryIds` excludes omitted entries. Default searches suppress recall echoes; ID lookup still works. Pagination divides records; `offset`/`rawLimit` divides an individual raw entry. Raw data preserves stored tool arguments, outputs, timestamps, and parent links. Thinking stays out of default search text. `compaction` and `branch_summary` are derived and can be filtered with `sourceClass`.
 
@@ -387,7 +416,7 @@ npm run bench
 npm run bench:quality
 ```
 
-`bench:quality` checks handoffs at 1, 5, 10 and 20 windows, Recall@5/10, ID retrieval and warm local caches with 3000 memories. It uses synthetic data without contacting a model.
+`bench:quality` checks handoffs at 1, 5, 10 and 20 windows, Recall@5/10, ID retrieval and warm local caches with 3000 memories. It uses synthetic data without contacting a model. It also compares a rule-based agent’s first and post-recall actions, exact arguments and source recovery on synthetic build manifests. Input estimates include extra recall requests and retransmission, not real model task success, cache hits or billing.
 
 Inspect published contents:
 
@@ -407,6 +436,8 @@ src/recall.ts            Recall tool and /pi-compact-recall command
 src/memory.ts            Memory commands and memory/new-window tools
 src/status.ts            Read-only /pi-compact-status diagnostics
 src/core/content.ts      Message text, files, thinking separation, and snippet boundaries
+src/core/active-context.ts  Request-only tool deduplication, deltas and masking
+src/core/summary-index.ts   Hierarchical window directory for the current branch
 src/core/language/      Unicode segmentation, language rules, and fuzzy matching
 src/core/semantic.ts    Optional local vector retrieval and process-local cache
 src/core/auto-recall.ts  Query signals and stop words

@@ -31,7 +31,18 @@ export interface SessionSummarySettings {
   maxEvidence: number;
 }
 
+export interface ActiveContextSettings {
+  enabled: boolean;
+  delta: boolean;
+  mask: boolean;
+  minChars: number;
+  targetChars: number;
+  keepRecent: number;
+  batchSize: number;
+}
+
 export interface PiCompactConfig {
+  activeContext: ActiveContextSettings;
   enabled: boolean;
   overrideDefaultCompaction: boolean;
   summaryMaxChars: number;
