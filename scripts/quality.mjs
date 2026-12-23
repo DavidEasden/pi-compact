@@ -118,7 +118,7 @@ const probe = (path) => {
   assert.equal(text, result(messages, id));
   baseline += tokens(messages);
   projected += tokens(out.messages);
-  return { out, original };
+  return { out, original, needsRecall };
 };
 for (let i = 0; i < 10; i++) {
   const path = "reports/module-" + i + ".json";
@@ -131,8 +131,14 @@ for (let i = 0; i < 10; i++) {
     probe(path);
   }
 }
+// 同一份历史分别测试明确点名和未点名的旧资料。前者应直接可用，后者仍要覆盖真实回查及重发开销。
 trace.push(user("older", "按 reports/module-0.json 最后记录的状态继续。"));
-const { out, original } = probe("reports/module-0.json");
+const named = probe("reports/module-0.json");
+assert.equal(named.needsRecall, false);
+trace.pop();
+trace.push(user("unnamed", "按第一份清单最后记录的状态继续。"));
+const { out, original, needsRecall } = probe("reports/module-0.json");
+assert.equal(needsRecall, true);
 const { same, delta, masked } = out.stats;
 assert.ok(same && delta && masked && replay > 0);
 let restored = 0;

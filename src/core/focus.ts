@@ -1,6 +1,45 @@
+import type { MessageLike } from "../types.ts";
 import { analyzeAutoRecallQuery } from "./auto-recall.ts";
 import type { SessionEvidence } from "./handoff.ts";
-import { normalizeText, queryTerms } from "./language/text.ts";
+import { normalizeText, normalizeWords, queryTerms } from "./language/text.ts";
+
+/** 只从当前可见的最后一条用户消息取点名信号，不让工具正文、系统提示或旧任务自荐。 */
+export const activeTaskMatcher = (messages: readonly MessageLike[]) => {
+  const content = messages.filter((message) => message.role === "user").at(-1)?.content;
+  const text = typeof content === "string" ? content : Array.isArray(content)
+    ? content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : "";
+  if (!text) return;
+  const query = (text.length > 4096 ? text.slice(0, 2048) + "\n" + text.slice(-2048) : text)
+    .normalize("NFKC").replaceAll("\\", "/");
+  const analysis = analyzeAutoRecallQuery(query);
+  const strong = analysis.signals.some((signal) => signal !== "multi-term" && signal !== "cjk-topic");
+  const terms = new Set(strong ? analysis.terms : []);
+  // 小写函数名需明确调用；补充反引号路径及包含非拉丁字符的文件名。
+  for (const hit of query.matchAll(/\b([A-Za-z_]\w{1,79})\s*\(/g)) terms.add(hit[1].toLowerCase());
+  for (const hit of query.matchAll(/\x60([^\x60\n]{2,160})\x60|[\p{L}\p{M}\p{N}_.~/-]{1,150}\.[A-Za-z][A-Za-z0-9]{0,7}\b/gu)) {
+    // 中文与路径之间常没有空格；不要让「请按」覆盖已识别出的 archive/Q03.txt。
+    const name = hit[1] ?? hit[0].replace(/^\p{Script=Han}+(?=[\w.~])/u, "");
+    if (hit[1] ? /[./]/.test(name) : /[^\x00-\x7f]/.test(name)) terms.add(name.toLowerCase());
+  }
+  // 提取器会将 src/getValue.ts 同时识别为路径、文件名和函数名。只有另行点名才使用短名。
+  let remaining = query.toLowerCase();
+  const names = [...terms].filter((term) => term.length <= 160).slice(0, 32)
+    .map((term) => term.replace(/^\.\//, "").replace(/\.$/, "")).filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+  const patterns = names.filter((term) => {
+    if (!remaining.includes(term)) return false;
+    if (/[./]/.test(term) && !term.includes(" ")) remaining = remaining.replaceAll(term, " ");
+    return true;
+  }).slice(0, 16).map((term) => {
+    const literal = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return /[./]/.test(term) ? "(?<![\\w.$-])" + literal + "(?![\\w$-]|\\.\\w)" : "(?<![\\w$])" + literal + "(?![\\w$])";
+  });
+  if (!patterns.length) return;
+  const named = new RegExp(patterns.join("|"));
+  const matches = (value: unknown) => typeof value === "string" && named.test(normalizeWords(value).replaceAll("\\", "/"));
+  return (args: Record<string, unknown>, body: string) => matches(args.path) || matches(args.command)
+    || matches(args.pattern) || matches(body);
+};
 
 /** 仅在本次压缩中使用命中词，不将指令或检索词写进历史、提示词或记忆。 */
 export const matchFocus = (items: SessionEvidence[], instructions: string, limit: number): Map<string, string[]> => {

@@ -391,6 +391,32 @@ test("Pi SDK：同轮真实工具循环可去重，禁用回查或预算不足�
   }
 });
 
+test("Pi SDK：点名旧路径免回查，低回查预算时跳过高成本遮蔽", async () => {
+  for (const recallMaxChars of [16000, 256]) {
+    const h = await createHarness({ config: { recallMaxChars, activeContext: { targetChars: 1, keepRecent: 1, batchSize: 2 } } });
+    try {
+      const source = "归档资料\n".repeat(600);
+      for (const id of ["Q01", "Q03", "Q09"]) {
+        h.sm.appendMessage(assistant(toolCall("read", { path: "archive/" + id + ".txt" }, { id }), { stopReason: "toolUse" }));
+        h.sm.appendMessage({ role: "toolResult", toolCallId: id, toolName: "read", isError: false,
+          content: [{ type: "text", text: id + source }], timestamp: Date.now() });
+      }
+      h.sync();
+      let results;
+      h.queue(async (context) => {
+        results = context.messages.filter((msg) => msg.role === "toolResult").map((msg) => msg.content[0].text);
+        return assistant("已读");
+      });
+      await h.session.prompt("请按 archive/Q03.txt 实现分拣规则");
+      if (recallMaxChars === 256) assert.equal(results[0], "Q01" + source);
+      else assert.equal(JSON.parse(results[0]).kind, "masked");
+      assert.equal(results[1], "Q03" + source);
+      assert.equal(results[2], "Q09" + source);
+      assert.deepEqual(h.errors, []);
+    } finally { h.close(); }
+  }
+});
+
 test("Pi SDK：仅本次 provider 请求压缩工具正文，保留原文、编辑与窗口索引", async () => {
   const h = await createHarness({ persistent: true, config: { activeContext: { targetChars: 1, keepRecent: 2, batchSize: 2 } } });
   try {
@@ -401,7 +427,9 @@ test("Pi SDK：仅本次 provider 请求压缩工具正文，保留原文、编�
       return h.sm.appendMessage({ role: "toolResult", toolCallId: id, toolName: "read", isError: false,
         content: [{ type: "text", text: content }], timestamp: Date.now() });
     };
-    const first = addRead("a", text);
+    // 首份资料与后文独立，遮蔽后确实能省下正文；仅搬移同一份全文的情形由单元测试覆盖。
+    const firstText = "早期归档\n".repeat(500);
+    const first = addRead("a", firstText);
     const edited = addRead("b", "要撤回的正文" + text);
     h.sm.appendContextEdit(edited, { content: "替换后" });
     const base = addRead("c", text);
@@ -418,14 +446,14 @@ test("Pi SDK：仅本次 provider 请求压缩工具正文，保留原文、编�
     assert.equal(JSON.parse(results[3].content[0].text).baseEntryId, base);
     assert.ok(received.some((msg) => msg.role === "system"));
     assert.equal(h.sm.getEntry(last).message.content[0].text, text + "修改");
-    assert.equal(SessionManager.open(h.sm.getSessionFile()).getEntry(first).message.content[0].text, text);
+    assert.equal(SessionManager.open(h.sm.getSessionFile()).getEntry(first).message.content[0].text, firstText);
     await h.session.compact();
     const recall = async (input) => JSON.parse((await h.tool("pi_compact_recall").execute("q", input, new AbortController().signal)).content[0].text);
     const root = await recall({ action: "expand" });
     const leaf = await recall({ action: "expand", nodeId: root.items[0].nodeId, limit: 30 });
     assert.ok(leaf.items.some((item) => item.entryId === first));
     assert.ok(!leaf.items.some((item) => item.entryId === edited));
-    assert.equal((await recall({ action: "read", entryIds: [first], raw: true })).message.content[0].text, text);
+    assert.equal((await recall({ action: "read", entryIds: [first], raw: true })).message.content[0].text, firstText);
     assert.deepEqual(h.errors, []);
   } finally { h.close(); }
 });

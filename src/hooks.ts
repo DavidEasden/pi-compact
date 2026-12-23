@@ -391,7 +391,7 @@ export const registerHooks = (pi: ExtensionAPI): void => {
       const branch = ctx.sessionManager.getBranch();
       if (!Array.isArray(branch) || !branch.length) return;
       const projection = buildSessionProjection(branch);
-      const result = projectActiveContext(event.messages, projection.entries, config.activeContext);
+      const result = projectActiveContext(event.messages, projection.entries, config.activeContext, config.recallMaxChars);
       if (result.messages === event.messages) return;
       if (config.debug) console.log(`[pi-compact] active-context: ${JSON.stringify(result.stats)}`);
       return { messages: result.messages };

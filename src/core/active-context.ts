@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
+import { DEFAULT_CONFIG } from "../config.ts";
 import type { ActiveContextSettings, MessageLike } from "../types.ts";
+import { messageText } from "./content.ts";
+import { activeTaskMatcher } from "./focus.ts";
 import { encodeHistoryData, isCheckOutput } from "./handoff.ts";
 
 interface Projection {
@@ -13,6 +16,7 @@ interface Observation {
   entryId: string;
   callId: string;
   read: boolean;
+  args: Record<string, unknown>;
   key: string;
   text: string;
 }
@@ -59,13 +63,13 @@ const observations = (messages: readonly MessageLike[], entries: readonly Projec
   const seen = new Set<string>();
   const results = new Set<string>();
   const pending = new Map<string, { name: string; arguments: Record<string, unknown> }>();
-  let turn = 0;
+  const turnStarts: number[] = [];
   for (const [index, msg] of messages.entries()) {
     if (msg.role === "system") continue;
     if (msg.role !== "toolResult") pending.clear();
     if (msg.role === "assistant" && Array.isArray(msg.content)) {
       const batch = msg.content.filter((part) => part?.type === "toolCall");
-      if (batch.length) turn++;
+      if (batch.length) turnStarts.push(index);
       for (const call of batch) {
         if (seen.has(call.id)) excluded.add(call.id);
         seen.add(call.id);
@@ -95,29 +99,26 @@ const observations = (messages: readonly MessageLike[], entries: readonly Projec
     if (read && (typeof args.path !== "string" || !args.path || INSTRUCTIONS.test(args.path))) continue;
     if (call.name === "bash" && (typeof args.command !== "string" || isCheckOutput(args.command, part.text))) continue;
     // 参数含路径、offset、limit；即便同一文件，也不能把不同区间当成同一快照。
-    rows.push({ index, turn, callId: id, entryId: source.entryId, read, key: JSON.stringify([call.name, args]), text: part.text });
+    rows.push({ index, turn: turnStarts.length, callId: id, entryId: source.entryId, read, args,
+      key: JSON.stringify([call.name, args]), text: part.text });
   }
-  return { rows: rows.filter((row) => !excluded.has(row.callId)), turn };
+  return { rows: rows.filter((row) => !excluded.has(row.callId)), turnStarts };
 };
 
 type Replacement = { kind: "same" | "delta" | "masked"; text: string };
 
-const replacements = (rows: Observation[], settings: ActiveContextSettings, cutoff = 0) => {
-  const changes = new Map<Observation, Replacement>();
+const replacement = (row: Observation, kind: Replacement["kind"], data: object): Replacement | undefined => {
+  const text = encodeHistoryData({ type: "pi-compact", kind, entryId: row.entryId, recall: "pi_compact_recall", ...data });
+  return text.length <= row.text.length * 0.65 ? { kind, text } : undefined;
+};
+
+const replacements = (rows: Observation[], settings: ActiveContextSettings, masked?: Map<Observation, Replacement>) => {
+  const changes = new Map(masked);
   const bases = new Map<string, Observation>();
   const shortened = new Map<string, Observation>();
   for (const row of rows) {
-    const replace = (kind: Replacement["kind"], data: object) => {
-      const text = encodeHistoryData({ type: "pi-compact", kind, entryId: row.entryId, recall: "pi_compact_recall", ...data });
-      if (text.length > row.text.length * 0.65) return false;
-      changes.set(row, { kind, text });
-      return true;
-    };
     // 遮蔽区不参与基准选择，绝不生成依赖已遮蔽原文或另一条差分的引用。
-    if (row.turn <= cutoff) {
-      replace("masked", { chars: row.text.length });
-      continue;
-    }
+    if (masked?.has(row)) continue;
     const base = bases.get(row.key);
     const previous = shortened.get(row.key);
     // 紧接着请求相同内容时给出全文，避免模型重复读取却只能得到引用。
@@ -126,7 +127,10 @@ const replacements = (rows: Observation[], settings: ActiveContextSettings, cuto
       const ref = { baseEntryId: base.entryId, baseCallId: base.callId };
       const same = base.text === row.text;
       const delta = settings.delta && row.read && Math.max(base.text.length, row.text.length) <= 100_000;
-      if (same ? replace("same", ref) : delta && replace("delta", { ...ref, ...lineDelta(base.text, row.text) })) {
+      const change = same ? replacement(row, "same", ref)
+        : delta && replacement(row, "delta", { ...ref, ...lineDelta(base.text, row.text) });
+      if (change) {
+        changes.set(row, change);
         shortened.set(row.key, row);
         continue;
       }
@@ -137,41 +141,67 @@ const replacements = (rows: Observation[], settings: ActiveContextSettings, cuto
   return changes;
 };
 
-// 只在完整批次结束时计算预算，批内新增消息不改变已发前缀。按去重、差分后的大小决定是否遮蔽。
-const maskBoundary = (rows: Observation[], changes: Map<Observation, Replacement>, turn: number, settings: ActiveContextSettings) => {
+// 用字符估算一次原文回查和重发，按八次请求分摊。只看已结算前缀，批内追加工具不改变旧决策。
+const REPLAY_HORIZON = 8;
+
+const planMasking = (messages: readonly MessageLike[], rows: Observation[], turnStarts: number[],
+  settings: ActiveContextSettings, baseline: Map<Observation, Replacement>, recallMaxChars: number) => {
   const { batchSize, keepRecent, targetChars } = settings;
-  const closed = Math.floor((turn - keepRecent) / batchSize) * batchSize;
-  if (!settings.mask || closed < batchSize) return 0;
-  const batches = new Map<number, number>();
-  let excess = -targetChars;
-  for (const row of rows) {
-    if (row.turn > closed + keepRecent) break;
-    const size = (changes.get(row)?.text ?? row.text).length;
-    excess += size;
-    if (row.turn > closed) continue;
-    const end = Math.ceil(row.turn / batchSize) * batchSize;
-    batches.set(end, (batches.get(end) ?? 0) + size);
+  const closed = Math.floor((turnStarts.length - keepRecent) / batchSize) * batchSize;
+  if (!settings.mask || closed < batchSize) return baseline;
+  const settled = rows.filter((row) => row.turn <= closed + keepRecent);
+  const size = (row: Observation, changes: Map<Observation, Replacement>) => (changes.get(row)?.text ?? row.text).length;
+  const total = settled.reduce((sum, row) => sum + size(row, baseline), 0);
+  if (total <= targetChars) return baseline;
+
+  const matches = activeTaskMatcher(messages);
+  const masked = new Map<Observation, Replacement>();
+  let end = 0;
+  let projected = total;
+  let largest = 0;
+  for (const row of settled) {
+    if (row.turn > closed || (row.turn > end && projected <= targetChars)) break;
+    if (matches?.(row.args, row.text)) continue;
+    const pointer = replacement(row, "masked", { chars: row.text.length });
+    if (!pointer) continue;
+    end = Math.ceil(row.turn / batchSize) * batchSize;
+    masked.set(row, pointer);
+    projected -= size(row, baseline) - pointer.text.length;
+    largest = Math.max(largest, row.text.length);
   }
-  // 软目标：指针和重新建立的全文基准也占空间，不以牺牲近期内容为代价硬截断。
-  let cutoff = 0;
-  for (const [end, size] of batches) {
-    if (excess <= 0) break;
-    cutoff = end;
-    excess -= size;
+  if (!masked.size) return baseline;
+
+  // 遮蔽基准后，后续引用可能变成全文。只比较重建后的净节省，不把原本的去重、差分收益算进来。
+  const candidate = replacements(rows, settings, masked);
+  const remaining = settled.reduce((sum, row) => sum + size(row, candidate), 0);
+  const gain = total - remaining;
+  if (gain <= 0) return baseline;
+
+  // 重发还包括未参与压缩的可见正文。按最大被遮蔽结果估算分页，忽略缓存折扣和供应商协议开销。
+  let replay = remaining;
+  let index = 0;
+  for (const row of settled) {
+    while (index < row.index) replay += messageText(messages[index++]).length;
+    index = row.index + 1;
   }
-  return cutoff;
+  const settledEnd = turnStarts[closed + keepRecent] ?? messages.length;
+  while (index < settledEnd) replay += messageText(messages[index++]).length;
+  const pages = Math.ceil(largest / recallMaxChars);
+  // 每次续读还要重发此前的各页。末页可能不满，按实际正文长度计入最后一次请求。
+  const replayCost = replay * pages + largest + recallMaxChars * pages * (pages - 1) / 2;
+  return gain * REPLAY_HORIZON > replayCost ? candidate : baseline;
 };
 
 /** 只依赖本轮可见消息，不跨分支缓存快照。 */
 export const projectActiveContext = <T extends { role: string }>(
   messages: T[], entries: readonly Projection[], settings: ActiveContextSettings,
+  recallMaxChars = DEFAULT_CONFIG.recallMaxChars,
 ) => {
   const stats = { same: 0, delta: 0, masked: 0, savedChars: 0 };
   if (!settings.enabled) return { messages, stats };
-  const { rows, turn } = observations(messages as MessageLike[], entries, settings.minChars);
-  let changes = replacements(rows, settings);
-  const cutoff = maskBoundary(rows, changes, turn, settings);
-  if (cutoff) changes = replacements(rows, settings, cutoff);
+  const { rows, turnStarts } = observations(messages as MessageLike[], entries, settings.minChars);
+  const baseline = replacements(rows, settings);
+  const changes = planMasking(messages, rows, turnStarts, settings, baseline, recallMaxChars);
   if (!changes.size) return { messages, stats };
   const output = messages.slice();
   for (const [row, { kind, text }] of changes) {

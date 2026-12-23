@@ -104,6 +104,85 @@ test("先按可逆压缩的实际大小判断预算，只遮蔽必要的最旧�
   assert.deepEqual(large.messages.slice(0, 10), run(unique.slice(0, 10), config).messages);
 });
 
+test("新任务点名已遮蔽的资料：只恢复目标，批内追加工具仍保留前缀", () => {
+  const history = Array.from({ length: 18 }, (_, i) => step(String(i), file, { path: "archive/Q" + i + ".txt" })).flat();
+  const before = run(history);
+  assert.equal(before.stats.masked, 8);
+  const task = { role: "user", content: [{ type: "image" }, { type: "text", text: "请按 archive/Q3.txt 的规则修改" }] };
+  const current = [...history, task];
+  const after = run(current);
+  assert.equal(after.stats.masked, 7);
+  assert.equal(after.messages[7], history[7]);
+  assert.equal(JSON.parse(body(after.messages[5])).kind, "masked");
+  const next = run([...current, ...step("more", file.repeat(8), { path: "other" })]);
+  assert.deepEqual(next.messages.slice(0, current.length), after.messages);
+  assert.deepEqual(run(history), before);
+});
+
+test("只匹配最新用户点名的路径、函数和错误，不把同名文件、子串、旧任务和提示当作目标", () => {
+  const config = { ...settings, keepRecent: 1, batchSize: 2, targetChars: 1 };
+  for (const [prompt, path, line, other, unrelated] of [
+    ["使用 src\\a.ts:23", "/repo/src/a.ts", "", "other/a.ts", ""],
+    ["查看 src/getValue.ts", "src/getValue.ts", "", "other/getValue.ts", "getValue()"],
+    ["查看 data/用户资料.md", "data/用户资料.md", "", "backup/用户资料.md", ""],
+    ["请按archive/Q03.txt里的内容", "archive/Q03.txt", "", "other/Q03.txt", ""],
+    ["根据src/foo.ts:56的逻辑", "/repo/src/foo.ts", "", "other/foo.ts", ""],
+    ["查阅data/用户资料.md", "data/用户资料.md", "", "other/用户资料.md", ""],
+    ["修复 src/getValue.ts 和 getValue()", "helpers.ts", "getValue()", "other.ts", "getValueExtra()"],
+    ["看 Q03.txt", "archive/Q03.txt", "", "archive/Q03.txt.bak", ""],
+    ["处理 getValue", "a.ts", "getValue()", "b.ts", "getValueExtra()"],
+    ["修复 route()", "a.ts", "function route()", "b.ts", "reroute()"],
+    ["定位 ERR_TIMEOUT", "a.ts", "ERR_TIMEOUT", "b.ts", "ERR_TIMEOUT_EXTRA"],
+    ["排查 TS2345", "a.ts", "error TS2345", "b.ts", "TS23456"],
+  ]) {
+    const messages = [{ role: "user", content: other }, { role: "system", content: other },
+      ...step("a", file + line, { path }), ...step("b", file + unrelated, { path: other }),
+      ...step("c", file, { path: "recent" }), { role: "user", content: prompt }, { role: "assistant", content: other }];
+    const out = run(messages, config);
+    assert.equal(out.stats.masked, 1, prompt);
+    assert.equal(out.messages[3], messages[3], prompt);
+    assert.equal(JSON.parse(body(out.messages[5])).kind, "masked", prompt);
+  }
+});
+
+test("点名保护不禁用可逆压缩，差分中的命中在基准被遮蔽时仍可见", () => {
+  const config = { ...settings, keepRecent: 1, batchSize: 4, targetChars: 1 };
+  const original = [...step("a"), ...step("b"), ...step("c", file + "ERR_TARGET"),
+    ...step("d", file, { path: "other" }), ...step("e", file, { path: "recent" })];
+  const byFile = run([...original, { role: "user", content: "请看 a.ts" }], config);
+  assert.equal(byFile.stats.same, 1);
+  assert.equal(byFile.stats.delta, 1);
+  assert.equal(byFile.stats.masked, 1);
+  assert.equal(JSON.parse(body(byFile.messages[5])).baseCallId, "a");
+  const byError = run([...original, { role: "user", content: "看 ERR_TARGET" }], config);
+  assert.equal(byError.stats.masked, 3);
+  assert.equal(body(byError.messages[5]), file + "ERR_TARGET");
+});
+
+test("遮蔽只省一个引用与指针的差价时保留原本的全文基准", () => {
+  const config = { ...settings, targetChars: 1, keepRecent: 2, batchSize: 1 };
+  const messages = [...step("a"), ...step("b"), ...step("c", file + "变动")];
+  const out = run(messages, config);
+  assert.deepEqual(out, run(messages, { ...config, mask: false }));
+  assert.equal(out.stats.same, 1);
+  assert.equal(out.stats.delta, 1);
+});
+
+test("重发可见前缀或分段回查代价过高时不遮蔽", () => {
+  const config = { ...settings, targetChars: 1, keepRecent: 1, batchSize: 1 };
+  const messages = [...step("a"), ...step("b", file, { path: "b" })];
+  assert.equal(run(messages, config).stats.masked, 1);
+  const overhead = [{ role: "system", content: file.repeat(10) }, ...messages];
+  assert.equal(run(overhead, config).stats.masked, 0);
+  assert.equal(projectActiveContext(messages, sources(messages), config, 256).stats.masked, 0);
+  const trailing = [...step("a"), ...step("tail", file.repeat(10), {}, "other")];
+  assert.equal(run(trailing, config).stats.masked, 0);
+  // 首轮可省近一整份正文，但多页累计重发已取回的内容后并不划算。
+  const paged = [...step("a", "x".repeat(8000)), ...step("last", "短")];
+  assert.equal(run(paged, config).stats.masked, 1);
+  assert.equal(projectActiveContext(paged, sources(paged), config, 500).stats.masked, 0);
+});
+
 test("保护失败、验证、指令文件、非文本、召回及未知工具；并行调用不拆对", () => {
   const config = { ...settings, targetChars: 1, batchSize: 1, keepRecent: 1 };
   const cases = [step("x", file, { command: "npm test" }, "bash"), step("x", file + "FAIL import", { command: "node run" }, "bash"),
