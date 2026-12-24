@@ -115,7 +115,7 @@ export const recordsFromEntries = (entries: SessionEntryLike[], allowedIds?: Set
 interface BranchIndex {
   entries: SessionEntryLike[];
   records: HistoryRecord[];
-  pending: Map<string, { name: string; files: string[] }>;
+  pending: Map<string, { name: string; files: string[]; fileRead?: HistoryRecord["fileRead"] }>;
   // 稀疏倒排表只为实际查询过的词构建，每次只扫描新增记录。
   terms: Map<string, { length: number; ids: Set<string> }>;
   weak: Map<string, WeakMap<HistoryRecord, string>>;
@@ -142,7 +142,12 @@ export const indexedBranch = (manager: object, entries: SessionEntryLike[]): His
     if (message?.role === "assistant" && Array.isArray(message.content)) {
       for (const part of message.content) {
         if (part?.type !== "toolCall" || typeof part.id !== "string" || typeof part.name !== "string") continue;
-        index.pending.set(part.id, { name: part.name, files: messageFiles({ content: [part] }) });
+        const { path, offset, limit } = part.arguments ?? {};
+        const fileRead = part.name === "read" && typeof path === "string" && path.length > 0 && path.length < 1000
+          && (offset == null || (Number.isSafeInteger(offset) && offset > 0))
+          && (limit == null || (Number.isSafeInteger(limit) && limit > 0))
+          ? { path, offset: offset ?? 1, limit: limit ?? undefined } : undefined;
+        index.pending.set(part.id, { name: part.name, files: messageFiles({ content: [part] }), fileRead });
       }
     }
     if (message?.role === "toolResult" && message.toolCallId) {
@@ -150,6 +155,7 @@ export const indexedBranch = (manager: object, entries: SessionEntryLike[]): His
       index.pending.delete(message.toolCallId);
       if (call && (!message.toolName || call.name === message.toolName)) {
         record.files = [...new Set([...call.files, ...record.files])];
+        if (call.fileRead) record.fileRead = call.fileRead;
         if (HISTORY_TOOL.test(call.name)) record.sourceClass = "derived";
       }
     }
@@ -217,6 +223,8 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   accept?: (record: HistoryRecord) => boolean;
   /** 已规范化的检索词；提供时跳过 queryTerms，供自动召回高置信门控使用。手动检索不要传此字段。 */
   terms?: string[];
+  /** 自动恢复在倒排命中后、计算词频及截取结果前复核词边界和最低覆盖度。 */
+  refine?: (record: HistoryRecord, matched: string[]) => string[];
   /** 可选本地余弦排名，从 1 开始；只在手动检索时传入。 */
   semantic?: ReadonlyMap<string, number>;
 } = {}): SearchHit[] => {
@@ -249,7 +257,8 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   const matchedByRecord = new Map<string, string[]>();
   for (const record of candidates) {
     const lower = index ? "" : normalize(searchText(record));
-    const matched = terms.filter((term) => index ? index.get(term)!.ids.has(record.entryId) : lower.includes(term));
+    const found = terms.filter((term) => index ? index.get(term)!.ids.has(record.entryId) : lower.includes(term));
+    const matched = found.length && options.refine ? options.refine(record, found) : found;
     matchedByRecord.set(record.entryId, matched);
     for (const term of matched) documentFrequency.set(term, (documentFrequency.get(term) ?? 0) + 1);
   }
@@ -276,7 +285,10 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   });
   const page = Math.max(1, options.page ?? 1);
   const size = Math.max(1, options.maxResults ?? 8);
-  const ranked = hits.sort((a, b) => Number(!!a.focus) - Number(!!b.focus) || b.score - a.score || b.sourceOrdinal - a.sourceOrdinal);
+  // 技术词同时命中的长日志不能被只含一个词的短消息挤出候选页。手动搜索仍用原排名。
+  const coverage = (hit: SearchHit) => options.refine ? matchedByRecord.get(hit.entryId)!.length : 0;
+  const ranked = hits.sort((a, b) => Number(!!a.focus) - Number(!!b.focus) || coverage(b) - coverage(a)
+    || b.score - a.score || b.sourceOrdinal - a.sourceOrdinal);
   const semantic = options.semantic;
   if (semantic?.size) {
     // 先分别排名，再用倒数排名融合。双路命中只有一个来源，完整短语优先。
@@ -318,6 +330,7 @@ export const searchRecords = (records: HistoryRecord[], query: string, options: 
   return unique.slice(start, pageLimit).map((hit) => {
     const matched = matchedByRecord.get(hit.entryId) ?? [];
     const focus = matched.length ? [...matched].sort((a, b) => weight(b) - weight(a)) : [hit.focus ?? options.file ?? ""];
+    if (options.refine) return { ...hit, matchedTerms: focus };
     return { ...hit, focus: focus[0], snippet: matchSnippet(`${hit.text}\n${hit.files.join(" ")}`, focus) };
   });
 };

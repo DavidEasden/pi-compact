@@ -3,6 +3,7 @@ import test from "node:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { formatRecallOutput } from "../src/recall.ts";
 import { recallHint, restoreHint } from "../src/core/recall-hint.ts";
+import { taskPrompt } from "../src/core/reference.ts";
 import { hashRecords, recordsFromEntries } from "../src/core/session.ts";
 import type { PiCompactConfig, SessionEntryLike } from "../src/types.ts";
 
@@ -92,9 +93,9 @@ test("原始摘录只出现在对应任务的请求副本，撤回、篡改或�
   assert.equal(restoreHint(messages, manager, branch, config, prompt), messages);
 });
 
-const archived = (path: string, text: string, id: string): SessionEntryLike[] => [
+const archived = (path: string, text: string, id: string, range: { offset?: number; limit?: number } = {}): SessionEntryLike[] => [
   { type: "message", id: "call-" + id, message: { role: "assistant", content: [
-    { type: "toolCall", name: "read", id, arguments: { path } },
+    { type: "toolCall", name: "read", id, arguments: { path, ...range } },
   ] } },
   { type: "message", id, message: { role: "toolResult", toolCallId: id, toolName: "read", isError: false,
     content: [{ type: "text", text }] } },
@@ -106,15 +107,89 @@ const archive = (head: SessionEntryLike[]) => {
   } };
   const branch: SessionEntryLike[] = [...head, message("tail", "保留"), checkpoint];
   const manager = {};
+  const query = (prompt: string) => recallHint({ manager, branch, checkpoint, prompt, config: DEFAULT_CONFIG, context: "" });
   const restore = (prompt: string) => {
-    const hint = recallHint({ manager, branch, checkpoint, prompt, config: DEFAULT_CONFIG, context: "" })!;
+    const hint = query(prompt);
     assert.ok(hint, prompt);
     branch.push({ type: "custom_message", id: "index-" + branch.length, ...hint });
     const messages = [{ role: "custom", ...hint }];
     return () => JSON.parse(restoreHint(messages, manager, branch, DEFAULT_CONFIG, prompt)[0].content).items;
   };
-  return { branch, restore };
+  return { branch, query, restore };
 };
+
+test("技术词先复核边界再分页，同时命中时不拿部分命中填满预算，锚点也不能落在前缀上", () => {
+  const body = "refreshToken() TS23456\r\n" + "编译中\n".repeat(2500) + "ＴＳ２３４５ at refreshToken()";
+  const { query, restore } = archive([
+    ...archived("build.log", body, "error"),
+    ...Array.from({ length: 45 }, (_, i) => message("prefix" + i, "TS23456 refreshTokenExtra " + i)),
+    ...Array.from({ length: 45 }, (_, i) => message("part" + i, "refreshToken " + i)),
+    message("wrong", "HTTP 503 AB-1234"), message("pass", "npm test 成功"),
+  ]);
+  for (const term of ["TS234", "refreshTo", "HTTP 500", "AB-123"]) assert.equal(query(term), undefined, term);
+  assert.deepEqual(query("上次 npm test。")?.details.sourceEntryIds, ["pass"]);
+  const hits = restore("查看 refreshToken 的 TS2345")();
+  assert.deepEqual(hits.map((item: any) => item.entryId), ["error"]);
+  assert.match(hits[0].excerpt, /ＴＳ２３４５ at refreshToken/);
+  assert.equal(hits[0].excerpt, body.slice(hits[0].textOffset));
+});
+
+test("分页读取按文件绝对行号选来源，拒绝同名、越界、分页提示和已经过时的索引", () => {
+  const path = "/repo/src/table.ts";
+  const page = Array.from({ length: 400 }, (_, i) => `第 ${i + 401} 行的内容`).join("\r\n");
+  const { query, restore, branch } = archive([
+    ...archived(path, "第一行", "start"), ...archived(path, page, "mid", { offset: 401, limit: 400 }),
+    ...archived(path, "页尾\n\n[Showing lines 801-801 of 1050. Use offset=802 to continue.]", "end", { offset: 801 }),
+    ...archived("/other/table.ts", "不同目录", "other"), ...archived("src/table.ts.bak", "备份", "bak"),
+    message("ref", "src/missing.ts:1"),
+  ]);
+  for (const prompt of ["src/table.ts:0", "src/table.ts:400", "src/table.ts:802", "src/table.ts:803", "table.ts:1", "src/missing.ts:1"]) {
+    assert.equal(query(prompt), undefined, prompt);
+  }
+  for (const prompt of ["src/table.ts#L705", "src/table.ts:705:4", "line 705 of /repo/src/table.ts", "第二份文件第 705 行"]) {
+    const [hit] = restore(prompt)();
+    assert.equal(hit.entryId, "mid", prompt);
+    assert.match(hit.excerpt, /第 705 行的内容/);
+    assert.equal(hit.excerpt, page.slice(hit.textOffset, hit.textOffset + hit.excerpt.length));
+  }
+  const cached = restore("请取 src/table.ts 第 401 行");
+  assert.match(cached()[0].excerpt, /^第 401 行/);
+  branch.push(...archived(path, "更新了这一行", "later", { offset: 401 }));
+  assert.equal(cached()[0].excerpt, undefined);
+});
+
+test("明确限定历史决定的主题时，不返回无关的新决定、普通讨论或同名文件正文", () => {
+  const { query, restore } = archive([
+    message("topic", "关于日志轮转，我们决定采用按天切分。"),
+    message("en", "We decided to use SQLite for offline import."),
+    message("path", "关于 src/queue.ts，决定保留同步接口。"),
+    message("other", "决定采用日志轮转器以外的实现。"), message("ask", "日志轮转决定采用什么？"),
+    message("new", "决定使用新界面。"), message("mention", "SQLite is installed."),
+    ...archived("src/queue.ts", "export function start() {}", "code"),
+  ]);
+  assert.equal(query("按上次关于订单同步的决定继续"), undefined);
+  assert.deepEqual(query("Recall the previous decision on offline import")?.details.sourceEntryIds, ["en"]);
+  assert.deepEqual(query("按之前关于 SQLite 的决定继续")?.details.sourceEntryIds, ["en"]);
+  assert.deepEqual(query("上次关于 src/queue.ts 的决定")?.details.sourceEntryIds, ["path"]);
+  assert.match(restore("按之前关于日志轮转的决定继续")()[0].excerpt, /按天切分/);
+});
+
+test("最初任务只追踪该任务中的明确路径；礼貌回复不打断续跑，编辑、歧义及其他任务不串读", () => {
+  const prompt = "按最初讨论过的那项工作最后记录的状态继续";
+  const { restore, branch } = archive([message("goal", "核对 src/report.ts"), ...archived("setup.ts", "初始化", "a"),
+    ...archived("src/report.ts", "第一版", "b"), ...archived("src/report.ts", "第二版", "c"),
+    message("other", "新任务"), ...archived("src/report.ts", "另一任务的版本", "d")]);
+  const selected = restore(prompt);
+  assert.equal(selected()[0].excerpt, "第二版");
+  branch.push(message("prior", prompt), message("ok", "好的"), message("go", "继续"));
+  assert.equal(taskPrompt("继续", branch), prompt);
+  branch.push({ type: "context_edit", targetId: "prior", replacement: null });
+  assert.equal(taskPrompt("继续", branch), "");
+  branch.push({ type: "context_edit", targetId: "goal", replacement: null });
+  assert.equal(selected()[0].excerpt, undefined);
+  const ambiguous = archive([message("goal", "核对报表"), ...archived("a.ts", "A", "a"), ...archived("b.ts", "B", "b")]);
+  assert.equal(ambiguous.query(prompt), undefined);
+});
 
 test("按读取序号或精确路径选版本，末行不指最新，短旧版和路径子串不抢占正文", () => {
   const path = "archive/Q03.txt";

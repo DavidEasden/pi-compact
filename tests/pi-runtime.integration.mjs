@@ -585,6 +585,55 @@ test("Pi SDK：跨窗口按序号、行号和路径取原文，重开 session、
   } finally { reopened?.close(); h.close(); }
 });
 
+test("Pi SDK：并行分页逆序返回、跨两次压缩后只展开包含所问绝对行号的那一页", async () => {
+  const h = await createHarness({ config: { sessionSummary: { maxEvidence: 2 } } });
+  try {
+    const call = (offset) => toolCall("read", { path: "/work/src/data.ts", offset, limit: 400 }, { id: "p" + offset });
+    const result = (offset) => {
+      const text = Array.from({ length: 400 }, (_, i) => `const row${i + offset} = ${i + offset};`).join("\r\n");
+      const id = h.sm.appendMessage({ role: "toolResult", toolName: "read", toolCallId: "p" + offset,
+        isError: false, content: [{ type: "text", text }], timestamp: Date.now() });
+      return { id, text };
+    };
+    const compact = async () => {
+      h.sm.appendMessage(assistant("已读"));
+      h.sm.appendMessage(user("检查进度"));
+      h.sm.appendMessage(assistant("已记录"));
+      h.sync();
+      await h.session.compact();
+    };
+    h.sm.appendMessage(user("核对表格"));
+    h.sm.appendMessage(assistant([call(1), call(401)], { stopReason: "toolUse" }));
+    const mid = result(401);
+    result(1);
+    await compact();
+    h.sm.appendMessage(user("接着读取下一页"));
+    h.sm.appendMessage(assistant(call(801), { stopReason: "toolUse" }));
+    result(801);
+    await compact();
+    assert.equal(h.compactions().length, 2);
+    const requests = [];
+    const respond = (context) => { requests.push(recovered(context)); return assistant("收到"); };
+    h.queue(respond, respond, respond, respond);
+    await h.session.prompt("查看 src/data.ts:615:10");
+    await h.session.prompt("取 src/data.ts#L712");
+    await h.session.prompt("查看 src/data.ts:1201");
+    for (const [i, n] of [615, 712].entries()) {
+      assert.deepEqual(requests[i].map((item) => item.entryId), [mid.id]);
+      const { excerpt, textOffset } = requests[i][0];
+      assert.ok(excerpt.includes(`const row${n} = ${n};`));
+      assert.equal(excerpt, mid.text.slice(textOffset, textOffset + excerpt.length));
+    }
+    assert.deepEqual(requests[2], []);
+    h.sm.appendContextEdit(mid.id, null);
+    h.sync();
+    await h.session.prompt("查看 src/data.ts:615:10");
+    assert.deepEqual(requests[3], []);
+    assert.equal(h.sm.getEntry(mid.id).message.content[0].text, mid.text);
+    assert.deepEqual(h.errors, []);
+  } finally { h.close(); }
+});
+
 test("Pi SDK：换窗工具续跑继承本轮任务，无需模型调用召回工具", async () => {
   const h = await createHarness({ config: { sessionSummary: { maxEvidence: 2 } } });
   try {

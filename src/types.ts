@@ -61,6 +61,8 @@ export interface HistoryRecord {
   kinds: RecordKind[];
   text: string;
   files: string[];
+  /** 仅在分支索引中关联配对 read 的文件区间，不从结果详情猜测路径或起始行。 */
+  fileRead?: { path: string; offset: number; limit?: number };
   toolCallIds: string[];
   sourceOrdinal: number;
   raw: unknown;
@@ -75,6 +77,8 @@ export interface SearchHit extends HistoryRecord {
   score: number;
   snippet: string;
   focus?: string;
+  /** 自动恢复复用边界复核后的命中词，优先选取区分度高的锚点。 */
+  matchedTerms?: string[];
 }
 
 export interface WindowManifest {

@@ -3,7 +3,7 @@ import { DEFAULT_CONFIG } from "../config.ts";
 import type { ActiveContextSettings, MessageLike, SessionEntryLike } from "../types.ts";
 import { messageText } from "./content.ts";
 import { activeTaskMatcher } from "./focus.ts";
-import { readAt, readOrdinal, taskPrompt, textContent } from "./reference.ts";
+import { initialTaskReads, readAt, readOrdinal, taskPrompt, textContent } from "./reference.ts";
 import { encodeHistoryData, isCheckOutput } from "./handoff.ts";
 
 interface Projection {
@@ -160,7 +160,10 @@ const planMasking = (messages: readonly MessageLike[], rows: Observation[], turn
   const prompt = taskPrompt(textContent(latest), branch ?? []);
   const matches = activeTaskMatcher(prompt);
   const ordinal = readOrdinal(prompt);
-  const referenced = ordinal == null ? undefined : readAt(branch ?? entries.map((item) => item.sourceEntry), ordinal, prompt);
+  const lineage = branch ?? entries.map((item) => item.sourceEntry);
+  // 任务指代有歧义时只保护最早线索的末次读取，不把它当作跨窗口展开的唯一答案。
+  const referenced = ordinal != null ? readAt(lineage, ordinal, prompt)
+    : !matches ? initialTaskReads(lineage, prompt)?.[0] : undefined;
   const masked = new Map<Observation, Replacement>();
   let end = 0;
   let projected = total;

@@ -123,6 +123,19 @@ test("未点名路径时按分支读取顺序保护目标，短结果也计入�
   }
 });
 
+test("最初任务的时间指代保护相应路径在该任务中的末次读取，其他资料仍可遮蔽", () => {
+  const config = { ...settings, keepRecent: 1, batchSize: 4, targetChars: 1 };
+  const history = [{ role: "user", content: "请检查 reports/a.txt" },
+    ...step("config", file, { path: "setup.txt" }), ...step("old", file, { path: "reports/a.txt" }),
+    ...step("latest", file + "新状态", { path: "reports/a.txt" }), ...step("unrelated", file, { path: "secondary.txt" }),
+    { role: "user", content: "下一项任务" }, ...step("other", file + "其他任务", { path: "reports/a.txt" })];
+  const runTask = (content: string) => run([...history, { role: "user", content }], config);
+  const result = runTask("按最初任务的最新状态继续");
+  assert.equal(body(result.messages[6]), file + "新状态");
+  assert.equal(result.stats.masked, 3);
+  assert.equal(JSON.parse(body(runTask("按之前的工作继续").messages[6])).kind, "masked");
+});
+
 test("新任务点名已遮蔽的资料：只恢复目标，批内追加工具仍保留前缀", () => {
   const history = Array.from({ length: 18 }, (_, i) => step(String(i), file, { path: "archive/Q" + i + ".txt" })).flat();
   const before = run(history);

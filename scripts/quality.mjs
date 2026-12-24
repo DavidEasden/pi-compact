@@ -8,6 +8,7 @@ import { DEFAULT_CONFIG } from "../src/config.ts";
 import { projectActiveContext } from "../src/core/active-context.ts";
 import { estimateTokensFromText } from "../src/core/content.ts";
 import { registerHooks } from "../src/hooks.ts";
+import { checkRecovery } from "./recovery-quality.mjs";
 import { formatRecallOutput } from "../src/recall.ts";
 import { buildHandoff } from "../src/core/handoff.ts";
 import { checkpointHandoff, renderLedger } from "../src/core/ledger.ts";
@@ -72,6 +73,8 @@ for (let window = 1; window <= 20; window++) {
   assert.equal(exact, queries.length);
 }
 
+checkRecovery();
+
 // 同一套离线规则从可见的构建清单决定下一步：定位阻塞位置或运行对应测试。
 // 逐轮比较实际参数；回查时计入新增调用、结果及再次发送的完整上下文，不模拟缓存折扣。
 const decide = (text) => {
@@ -131,7 +134,7 @@ for (let i = 0; i < 10; i++) {
     probe(path);
   }
 }
-// 同一份历史测试路径、序号与无定位线索三种提问；最后一种仍覆盖实际回查及重发开销。
+// 保持原有 33 次提问不变，区分精确路径、序号和最初任务的时间线索。
 trace.push(user("older", "按 reports/module-0.json 最后记录的状态继续。"));
 const named = probe("reports/module-0.json");
 assert.equal(named.needsRecall, false);
@@ -141,23 +144,37 @@ const referenced = probe("reports/module-0.json");
 assert.equal(referenced.needsRecall, false);
 trace.pop();
 trace.push(user("indirect", "按最初讨论过的那项工作最后记录的状态继续。"));
-const { out, original, needsRecall } = probe("reports/module-0.json");
-assert.equal(needsRecall, true);
-const { same, delta, masked } = out.stats;
-assert.ok(same && delta && masked && replay > 0);
-let restored = 0;
-for (const [i, message] of out.messages.entries()) {
-  if (message === trace[i].message) continue;
-  const { entryId } = JSON.parse(message.content[0].text);
-  assert.deepEqual(JSON.parse(original(entryId)), trace[i]);
-  restored++;
-}
-assert.equal(restored, same + delta + masked);
-console.log(`合成清单（规则代理）：首次动作一致=${direct}/${samples} 允许回查后=${matched}/${samples} 末轮原文恢复=${restored}/${same + delta + masked}（去重=${same} 差分=${delta} 遮蔽=${masked}）`);
+const checkOriginals = ({ out, original }) => {
+  let restored = 0;
+  for (const [i, message] of out.messages.entries()) {
+    if (message === trace[i].message) continue;
+    const { entryId } = JSON.parse(message.content[0].text);
+    assert.deepEqual(JSON.parse(original(entryId)), trace[i]);
+    restored++;
+  }
+  const { same, delta, masked } = out.stats;
+  assert.equal(restored, same + delta + masked);
+  return `${restored}/${same + delta + masked}（去重=${same} 差分=${delta} 遮蔽=${masked}）`;
+};
+const indirect = probe("reports/module-0.json");
+assert.equal(indirect.needsRecall, false);
+console.log(`合成清单（规则代理）：首次动作一致=${direct}/${samples} 允许回查后=${matched}/${samples} 末轮原文恢复=${checkOriginals(indirect)}`);
 console.log(`累计输入估算 token：原始=${baseline} 压缩=${projected} 回查及重发=${replay} 净降幅=${((1 - (projected + replay) / baseline) * 100).toFixed(1)}%`);
-assert.ok(direct / samples >= 0.95);
+assert.equal(direct, samples);
 assert.equal(matched, samples);
 assert.ok(projected + replay < baseline);
+
+// 另测没有时间、文件或序号线索的提问，不能靠放弃遮蔽提高首次命中率。
+trace.pop();
+trace.push(user("unspecified", "按讨论过的那项工作最后记录的状态继续。"));
+const beforeReplay = replay;
+const control = probe("reports/module-0.json");
+assert.equal(control.needsRecall, true);
+const { same, delta, masked } = control.out.stats;
+assert.ok(same && delta && masked && replay > beforeReplay);
+assert.equal(matched, samples);
+assert.ok(projected + replay < baseline);
+console.log(`额外无定位线索对照：回查后动作一致，原文恢复=${checkOriginals(control)} 回查及重发估算 token=${replay - beforeReplay}`);
 
 const cwd = mkdtempSync(join(tmpdir(), "pi-compact-quality-"));
 try {

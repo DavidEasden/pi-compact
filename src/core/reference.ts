@@ -1,4 +1,5 @@
 import type { HistoryRecord, MessageLike, SessionEntryLike } from "../types.ts";
+import { activeTaskTerms, taskPattern } from "./focus.ts";
 import { controlOnly } from "./language/intent.ts";
 import { normalizeText, originalPosition } from "./language/text.ts";
 
@@ -20,7 +21,7 @@ export const taskPrompt = (prompt: string, branch: readonly SessionEntryLike[]):
     if (entry.type !== "message" || entry.message?.role !== "user") continue;
     if (edited.has(entry.id) || entry.message.excludeFromContext) break;
     const text = textContent(entry.message);
-    if (!continuing(text)) return text;
+    if (text.trim() && !continuing(text) && !controlOnly.test(text.trim())) return text;
   }
   return "";
 };
@@ -75,41 +76,109 @@ export const readAt = (entries: readonly SessionEntryLike[], ordinal: number, pr
   return found;
 };
 
-// 路径明确时以读取顺序区分同一文件的版本，避免短旧版或同名子串因词频排名靠前。
+const pathKey = (path: string) => normalizeText(path).replaceAll("\\", "/").replace(/^\.\//, "");
+const pathTerm = (term: string) => /[./]/.test(term) && !term.includes(" ");
+const refersTo = (path: string, name: string) => path === name || (!name.startsWith("/") && path.endsWith("/" + name));
+
+/** 仅在明确问最初任务的最近状态时定位。按路径首次出现排序，每个路径只留该任务的末次读取。 */
+export const initialTaskReads = (entries: readonly SessionEntryLike[], prompt: string) => {
+  const query = normalizeText(prompt);
+  if (!/(?:最初|最早|第一项|第一个)(?:讨论过?|提到过?|开始)?(?:的)?(?:那项|那个)?(?:工作|任务)|\b(?:original|initial|first) (?:task|assignment)\b/.test(query)
+    || !/(?:最新|最后(?:一次)?(?:记录)?的?)(?:状态|进度|结果|版本)|\b(?:latest|last recorded|most recent) (?:state|status|progress|result|version)\b/.test(query)) return;
+  const hidden = new Set(entries.filter((e) => e.type === "context_edit").map((e) => e.targetId));
+  const calls = new Map<string, string>();
+  const latest = new Map<string, string>();
+  let names: string[] | undefined;
+  for (const entry of entries) {
+    const msg = entry.message;
+    if (entry.type !== "message" || !msg) continue;
+    if (msg.role === "user") {
+      if (hidden.has(entry.id) || msg.excludeFromContext) return [];
+      const text = textContent(msg).trim();
+      if (!text || controlOnly.test(text)) continue;
+      if (names) break;
+      names = activeTaskTerms(text).filter(pathTerm);
+    }
+    if (!names) continue;
+    if (msg.role === "assistant" && Array.isArray(msg.content)) {
+      for (const call of msg.content) {
+        if (call?.type !== "toolCall" || call.name !== "read" || typeof call.arguments?.path !== "string") continue;
+        if (hidden.has(entry.id) || msg.excludeFromContext) return [];
+        calls.set(call.id, pathKey(call.arguments.path));
+      }
+    }
+    if (msg.role !== "toolResult" || msg.toolName !== "read" || !msg.toolCallId || !entry.id) continue;
+    const path = calls.get(msg.toolCallId);
+    calls.delete(msg.toolCallId);
+    if (!path || (names.length && !names.some((name) => refersTo(path, name)))) continue;
+    if (hidden.has(entry.id) || msg.excludeFromContext) return [];
+    latest.set(path, entry.id);
+  }
+  return [...latest.values()];
+};
+
+const requestedLine = (prompt: string) => {
+  const match = /第\s*(\d+)\s*行|\bline\s+(\d+)\b|\.[a-z]\w{0,7}(?::|#L)(\d+)\b/i.exec(prompt.normalize("NFKC"));
+  return match && Number(match[1] ?? match[2] ?? match[3]);
+};
+
+// read 的 offset 和请求中的行号都从 1 起算，分页提示不属于文件正文。
+const lineStart = (body: string, target: number, read?: HistoryRecord["fileRead"]) => {
+  const relative = target - (read?.offset ?? 1);
+  if (!Number.isSafeInteger(relative) || relative < 0 || relative >= (read?.limit ?? Infinity)) return -1;
+  let start = 0;
+  for (let n = 0; n < relative; n++) {
+    start = body.indexOf("\n", start) + 1;
+    if (!start || start >= body.length) return -1;
+  }
+  if (read && /^(?:\n)?\[(?:Showing lines |\d+ more lines in file\.|Line \d+ is .+exceeds )/.test(body.slice(start, start + 180))) return -1;
+  return start;
+};
+
+// 精确路径优先。相对路径可匹配唯一的目录后缀；同名文件不能靠读取时间猜测。
 export const namedReads = (corpus: HistoryRecord[], terms: string[], prompt: string) => {
-  if (terms.length !== 1 || !/[./]/.test(terms[0])) return;
-  const rows = corpus.filter((row) => row.message?.role === "toolResult" && row.message.toolName === "read"
-    && row.files.some((path) => normalizeText(path).replaceAll("\\", "/").replace(/^\.\//, "") === terms[0]));
-  if (!rows.length) return;
+  const paths = terms.filter(pathTerm);
+  if (paths.length !== 1) return;
+  const [name] = paths;
+  const files = new Map<string, HistoryRecord[]>();
+  for (const row of corpus) {
+    if (!row.fileRead || row.message?.toolName !== "read") continue;
+    const path = pathKey(row.fileRead.path);
+    if (!refersTo(path, name)) continue;
+    if (!files.has(path)) files.set(path, []);
+    files.get(path)!.push(row);
+  }
+  const line = requestedLine(prompt);
+  // 文件行号必须有真实的读取结果，不能退回到提过该路径的用户消息。
+  if (!files.size) return line == null ? undefined : [];
+  const rows = files.get(name) ?? (files.size === 1 ? [...files.values()][0] : []);
   const first = /最早|最初|原始版本|第一(?:次|版)|\b(?:first (?:read|version)|original|earliest)\b/i.test(prompt);
   const last = latestRead.test(prompt) || /上一次|上次|最后一次|\blast (?:read|version)\b/i.test(prompt);
   const ordinal = readOrdinal(prompt);
+  let versions: HistoryRecord[];
   if (ordinal != null && !last) {
     const row = rows.at(ordinal > 0 ? ordinal - 1 : -1);
-    return row ? [row] : [];
+    versions = row ? [row] : [];
+  } else if (first !== last) {
+    versions = first ? rows.slice(0, 1) : rows.slice(-1);
+  } else {
+    versions = rows.reverse();
   }
-  if (first !== last) return first ? rows.slice(0, 1) : rows.slice(-1);
-  return rows.reverse();
+  if (line == null) return versions;
+  const page = versions.find((row) => !row.message?.isError && lineStart(textContent(row.message), line, row.fileRead) >= 0);
+  return page ? [page] : [];
 };
 
 /** 返回原文中的锚点，位置请求优先于路径等只在元数据中出现的词。 */
-export const passageAnchor = (body: string, prompt: string, terms: string[]) => {
+export const passageAnchor = (body: string, prompt: string, terms: string[], read?: HistoryRecord["fileRead"]) => {
   prompt = prompt.normalize("NFKC");
-  const line = /(?:第\s*(\d+)\s*行|\bline\s+(\d+)\b)/i.exec(prompt);
-  if (line) {
-    const target = Number(line[1] ?? line[2]);
-    let start = 0;
-    for (let n = 1; n < target; n++) {
-      start = body.indexOf("\n", start) + 1;
-      if (!start) return body.length;
-    }
-    return start;
-  }
+  const line = requestedLine(prompt);
+  if (line != null) return lineStart(body, line, read);
   if (/末尾|结尾|最后一行|\b(?:end|last line|tail)\b/i.test(prompt)) return body.length;
   if (/中间|中部|正中|\b(?:middle|center|centre)\b/i.test(prompt)) return Math.floor(body.length / 2);
   if (/开头|开篇|第一行|\b(?:start|first line|beginning)\b/i.test(prompt)) return 0;
   for (const term of terms) {
-    const pos = originalPosition(body, term);
+    const pos = originalPosition(body, term, new RegExp(taskPattern(term)));
     if (pos >= 0) return pos;
   }
   return 0;

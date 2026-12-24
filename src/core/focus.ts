@@ -6,11 +6,12 @@ import { normalizeText, normalizeWords, queryTerms } from "./language/text.ts";
 export const activeTaskTerms = (text: string) => {
   if (!text) return [];
   const query = (text.length > 4096 ? text.slice(0, 2048) + "\n" + text.slice(-2048) : text)
-    .normalize("NFKC").replaceAll("\\", "/");
+    .normalize("NFKC").replaceAll("\\", "/").replace(/(\.[a-z]\w{0,7})#L\d+(?:-L?\d+)?\b/gi, "$1");
   const analysis = analyzeAutoRecallQuery(query);
   const strong = analysis.signals.some((signal) => signal !== "multi-term" && signal !== "cjk-topic");
   const terms = new Set(strong ? analysis.terms : []);
   // 小写函数名需明确调用；补充反引号路径及包含非拉丁字符的文件名。
+  for (const hit of query.matchAll(/\b[A-Za-z]:\/(?:[\w.-]+\/)*[\w.-]+/g)) terms.add(hit[0].toLowerCase());
   for (const hit of query.matchAll(/\b([A-Za-z_]\w{1,79})\s*\(/g)) terms.add(hit[1].toLowerCase());
   for (const hit of query.matchAll(/\x60([^\x60\n]{2,160})\x60|[\p{L}\p{M}\p{N}_.~/-]{1,150}\.[A-Za-z][A-Za-z0-9]{0,7}\b/gu)) {
     // 中文与路径之间常没有空格；不要让「请按」覆盖已识别出的 archive/Q03.txt。
@@ -18,22 +19,26 @@ export const activeTaskTerms = (text: string) => {
     if (hit[1] ? /[./]/.test(name) : /[^\x00-\x7f]/.test(name)) terms.add(name.toLowerCase());
   }
   // 提取器会将 src/getValue.ts 同时识别为路径、文件名和函数名。只有另行点名才使用短名。
-  let remaining = query.toLowerCase();
+  let remaining = normalizeText(query);
   const names = [...terms].filter((term) => term.length <= 160).slice(0, 32)
-    .map((term) => term.replace(/^\.\//, "").replace(/\.$/, "")).filter(Boolean)
+    .map((term) => normalizeText(term).replace(/^\.\//, "").replace(/[.,;:!?。，；：！？`]+$/, "")).filter(Boolean)
     .sort((a, b) => b.length - a.length);
   return names.filter((term) => {
     if (!remaining.includes(term)) return false;
-    if (/[./]/.test(term) && !term.includes(" ")) remaining = remaining.replaceAll(term, " ");
+    // 完整路径、命令、HTTP 状态或工单号中的短词，只有另行点名才可独立命中。
+    if (/[./\s-]/.test(term)) remaining = remaining.replaceAll(term, " ");
     return true;
   }).slice(0, 16);
 };
 
+/** 活跃窗口和归档检索使用同一套标识符、错误码与文件边界。 */
+export const taskPattern = (term: string) => {
+  const literal = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return /[./]/.test(term) ? "(?<![\\w.$-])" + literal + "(?![\\w$-]|\\.\\w)" : "(?<![\\w$])" + literal + "(?![\\w$])";
+};
+
 export const activeTaskMatcher = (prompt: string) => {
-  const patterns = activeTaskTerms(prompt).map((term) => {
-    const literal = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return /[./]/.test(term) ? "(?<![\\w.$-])" + literal + "(?![\\w$-]|\\.\\w)" : "(?<![\\w$])" + literal + "(?![\\w$])";
-  });
+  const patterns = activeTaskTerms(prompt).map(taskPattern);
   if (!patterns.length) return;
   const named = new RegExp(patterns.join("|"));
   const matches = (value: unknown) => typeof value === "string" && named.test(normalizeWords(value).replaceAll("\\", "/"));

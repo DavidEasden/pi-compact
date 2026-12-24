@@ -64,16 +64,18 @@ export const queryTerms = (query: string): string[] => {
 };
 
 /** 命中定位先走原文快路径。只对最终可见的变长匹配做前缀二分，不建立逐字符偏移表。 */
-export const originalPosition = (text: string, term: string): number => {
+export const originalPosition = (text: string, term: string, pattern?: RegExp): number => {
   const needle = normalizeText(term);
   if (!needle) return 0;
   const lower = text.toLowerCase();
-  if (lower.length === text.length) {
+  if (!pattern && lower.length === text.length) {
     const at = lower.indexOf(needle);
     if (at >= 0) return at;
   }
-  const at = normalizeText(text).indexOf(needle);
+  const normalized = normalizeText(text);
+  const at = pattern ? normalized.replaceAll("\\", "/").search(pattern) : normalized.indexOf(needle);
   if (at < 0) return -1;
+  if (lower.length === text.length && normalized === lower) return at;
   let left = 0;
   let right = text.length;
   while (left < right) {
