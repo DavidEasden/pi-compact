@@ -1,14 +1,10 @@
-import type { MessageLike } from "../types.ts";
 import { analyzeAutoRecallQuery } from "./auto-recall.ts";
 import type { SessionEvidence } from "./handoff.ts";
 import { normalizeText, normalizeWords, queryTerms } from "./language/text.ts";
 
-/** 只从当前可见的最后一条用户消息取点名信号，不让工具正文、系统提示或旧任务自荐。 */
-export const activeTaskMatcher = (messages: readonly MessageLike[]) => {
-  const content = messages.filter((message) => message.role === "user").at(-1)?.content;
-  const text = typeof content === "string" ? content : Array.isArray(content)
-    ? content.filter((part) => part?.type === "text" && typeof part.text === "string").map((part) => part.text).join("\n") : "";
-  if (!text) return;
+/** 只从本次任务提取点名信号，不让工具正文或系统提示自荐。 */
+export const activeTaskTerms = (text: string) => {
+  if (!text) return [];
   const query = (text.length > 4096 ? text.slice(0, 2048) + "\n" + text.slice(-2048) : text)
     .normalize("NFKC").replaceAll("\\", "/");
   const analysis = analyzeAutoRecallQuery(query);
@@ -26,11 +22,15 @@ export const activeTaskMatcher = (messages: readonly MessageLike[]) => {
   const names = [...terms].filter((term) => term.length <= 160).slice(0, 32)
     .map((term) => term.replace(/^\.\//, "").replace(/\.$/, "")).filter(Boolean)
     .sort((a, b) => b.length - a.length);
-  const patterns = names.filter((term) => {
+  return names.filter((term) => {
     if (!remaining.includes(term)) return false;
     if (/[./]/.test(term) && !term.includes(" ")) remaining = remaining.replaceAll(term, " ");
     return true;
-  }).slice(0, 16).map((term) => {
+  }).slice(0, 16);
+};
+
+export const activeTaskMatcher = (prompt: string) => {
+  const patterns = activeTaskTerms(prompt).map((term) => {
     const literal = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     return /[./]/.test(term) ? "(?<![\\w.$-])" + literal + "(?![\\w$-]|\\.\\w)" : "(?<![\\w$])" + literal + "(?![\\w$])";
   });

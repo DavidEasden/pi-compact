@@ -77,18 +77,16 @@ test("配置初始化会递归创建项目级 .pi 配置", () => {
     });
     writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ autoRecall: false }));
     assert.equal(loadConfig(cwd).autoRecall, false);
-    assert.equal(loadConfig(cwd).autoRecallMode, "off");
-    writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ autoRecallMode: "hint" }));
-    assert.equal(loadConfig(cwd).autoRecallMode, "hint");
-    assert.equal(loadConfig(cwd).autoRecall, true);
-    writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ autoRecall: false, autoRecallMode: "full" }));
-    assert.equal(loadConfig(cwd).autoRecallMode, "full");
-    writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ autoRecall: true, autoRecallMode: "off" }));
-    assert.equal(loadConfig(cwd).autoRecallMode, "off");
-    writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ autoRecallMode: "nope", autoRecall: false }));
-    assert.equal(loadConfig(cwd).autoRecallMode, "off");
-    writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ autoRecallMode: "after-compact" }));
-    assert.equal(loadConfig(cwd).autoRecallMode, "hint");
+    for (const [input, expected] of [
+      [{ autoRecallMode: "hint" }, true], [{ autoRecallMode: "full" }, true],
+      [{ autoRecall: false, autoRecallMode: "full" }, false], [{ autoRecall: true, autoRecallMode: "off" }, false],
+      [{ autoRecallMode: "nope", autoRecall: false }, false], [{ autoRecallMode: "after-compact" }, true],
+    ] as const) {
+      writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify(input));
+      const config = loadConfig(cwd);
+      assert.equal(config.autoRecall, expected);
+      assert.equal("autoRecallMode" in config, false);
+    }
     scaffoldConfig(cwd);
   } finally {
     rmSync(cwd, { recursive: true, force: true });

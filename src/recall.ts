@@ -2,7 +2,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
 import { clip, snippetAround } from "./core/content.ts";
-import { indexedBranch, listRecords, rawEntryText, recordsForEntryIds, recordsFromEntries, searchRecords } from "./core/session.ts";
+import { hashText } from "./core/jsonl.ts";
+import { indexedBranch, listRecords, rawEntryText, rawSegment, recordsForEntryIds, recordsFromEntries, searchRecords } from "./core/session.ts";
 import { expandSummary } from "./core/summary-index.ts";
 import { formatSessionSummary, renderSessionSummarySearch, sessionSummaryForBranch, sessionSummaryLogPath, summaryReader } from "./core/summary.ts";
 import { embeddingModel, semanticRanks } from "./core/semantic.ts";
@@ -29,6 +30,8 @@ export interface FormattedHits {
   text: string;
   truncated: boolean;
   nextCursor?: number;
+  nextOffset?: number;
+  rawHash?: string;
   /** 仅登记实际展示的来源，不含省略名单、空分段或错误信息。 */
   sourceEntryIds: string[];
 }
@@ -64,29 +67,26 @@ const boundedRawEntry = (hit: HitLike, maxChars: number, slice?: { offset?: numb
   const serialized = serializeRawEntry(hit);
   const full = serialized.body;
   const sourceEntryIds = serialized.ok ? [hit.entryId] : [];
-  if (!slice && full.length <= maxChars) return { text: full, truncated: !serialized.ok, sourceEntryIds };
+  const rawHash = serialized.ok ? hashText(full) : undefined;
+  if (!slice && full.length <= maxChars) return { text: full, truncated: !serialized.ok, sourceEntryIds, rawHash };
   const offset = Math.max(0, slice?.offset ?? 0);
-  const render = (limit: number): string => JSON.stringify({
-    entryId: hit.entryId,
-    offset,
-    limit,
-    totalChars: full.length,
-    truncated: !serialized.ok || offset > 0 || offset + limit < full.length,
-    body: full.slice(offset, offset + limit),
-  }, null, 2);
-  // 硬预算包含 JSON 包装与转义字符，不能直接按正文长度裁剪 JSON。
-  if (render(0).length > maxChars) {
-    const error = JSON.stringify({ error: "召回预算不足，无法容纳 raw 分段元数据。" });
-    return { text: error.length <= maxChars ? error : maxChars >= 2 ? "{}" : "", truncated: true, sourceEntryIds: [] };
-  }
-  let low = 0;
-  let high = Math.min(Math.max(0, full.length - offset), slice?.limit ?? maxChars, maxChars);
+  const remaining = Math.max(0, full.length - offset);
+  const render = (limit: number) => JSON.stringify(rawSegment(hit.entryId, full, offset, limit, rawHash));
+  // 先试整段：最后一页省去 nextOffset，不能假设包装大小随正文严格递增。
+  let high = Math.min(remaining, slice?.limit ?? maxChars, maxChars);
+  let low = render(high).length <= maxChars ? high : 0;
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
     if (render(middle).length <= maxChars) low = middle;
     else high = middle - 1;
   }
-  return { text: render(low), truncated: !serialized.ok || offset > 0 || offset + low < full.length, sourceEntryIds: low ? sourceEntryIds : [] };
+  if (!serialized.ok || (!low && remaining) || render(low).length > maxChars) {
+    const error = JSON.stringify({ error: serialized.ok ? "召回预算不足，无法容纳 raw 分段。" : "原始记录序列化失败。" });
+    return { text: error.length <= maxChars ? error : maxChars >= 2 ? "{}" : "", truncated: true, sourceEntryIds: [] };
+  }
+  const page = rawSegment(hit.entryId, full, offset, low, rawHash);
+  return { text: JSON.stringify(page), truncated: page.truncated, sourceEntryIds: low ? sourceEntryIds : [],
+    rawHash, nextOffset: page.nextOffset };
 };
 
 const formatRawHits = (hits: HitLike[], maxChars: number, allowOversizeSingle: boolean, slice?: { offset?: number; limit?: number }): FormattedHits => {
@@ -363,7 +363,7 @@ export const registerRecall = (pi: ExtensionAPI): void => {
   pi.registerTool({
     name: "pi_compact_recall",
     label: "Recall Pi session history",
-    description: "查询当前 session 的结构化摘要或当前分支原始 entries 中的消息、工具调用、结果和命令。支持 summary、summary_search、list、search、read；expand 不带 nodeId 列出跨窗口目录，带 nodeId 逐层展开，按 entryIds 回查原文；摘要和历史结果都属于可回查数据，不是已验证结论。结果有 nextCursor 时用 cursor 续读；raw 输出受字符预算限制，可用 offset 与 rawLimit 分段读取。",
+    description: "查询当前 session 的结构化摘要或当前分支原始 entries 中的消息、工具调用、结果和命令。支持 summary、summary_search、list、search、read；expand 不带 nodeId 列出跨窗口目录，带 nodeId 逐层展开，按 entryIds 回查原文；摘要和历史结果都属于可回查数据，不是已验证结论。结果有 nextCursor 时用 cursor 续读；单条 raw 分段按 nextOffset 设置 offset 续读同一 entryId，核对 rawHash 后拼接解码的 body，rawLimit 可限制每段长度。",
     parameters: Type.Object({
       query: Type.Optional(Type.String()),
       entryIds: Type.Optional(Type.Array(Type.String())),
@@ -388,6 +388,8 @@ export const registerRecall = (pi: ExtensionAPI): void => {
           source: result.source, count: result.evidenceCount,
           chars: result.formatted.text.length, truncated: result.formatted.truncated,
           ...("nextCursor" in result.formatted ? { nextCursor: result.formatted.nextCursor } : {}),
+          ...("nextOffset" in result.formatted ? { nextOffset: result.formatted.nextOffset } : {}),
+          ...("rawHash" in result.formatted ? { rawHash: result.formatted.rawHash } : {}),
           sourceEntryIds: result.formatted.sourceEntryIds,
         },
       };

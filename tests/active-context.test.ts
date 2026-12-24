@@ -104,6 +104,25 @@ test("先按可逆压缩的实际大小判断预算，只遮蔽必要的最旧�
   assert.deepEqual(large.messages.slice(0, 10), run(unique.slice(0, 10), config).messages);
 });
 
+test("未点名路径时按分支读取顺序保护目标，短结果也计入序号", () => {
+  const trace = (mark: string) => Array.from({ length: 18 }, (_, i) => step(String(i),
+    "材料\r\n".repeat(310) + (i ? "Z" : mark) + "\n" + "完毕\n".repeat(440), { path: "reports/item-" + i + ".txt" })).flat();
+  const question = { role: "user", content: "只回答第一份记录中间单独一行的字母。" };
+  const a = trace("A"), b = trace("B");
+  assert.deepEqual(run(a).messages, run(b).messages);
+  for (const [history, answer] of [[a, "A"], [b, "B"]] as const) {
+    const result = run([...history, question]);
+    assert.equal(body(result.messages[1]), body(history[1]));
+    assert.ok(body(result.messages[1]).includes("\n" + answer + "\n"));
+    assert.equal(result.stats.masked, 7);
+    for (const prompt of ["第 2 个文件的中间", "second file", "第２份资料的结尾"]) {
+      const short = step("short", "短", { path: "short.txt" });
+      const messages = [...short, ...history, { role: "user", content: prompt }];
+      assert.equal(run(messages).messages[3], history[1], prompt);
+    }
+  }
+});
+
 test("新任务点名已遮蔽的资料：只恢复目标，批内追加工具仍保留前缀", () => {
   const history = Array.from({ length: 18 }, (_, i) => step(String(i), file, { path: "archive/Q" + i + ".txt" })).flat();
   const before = run(history);

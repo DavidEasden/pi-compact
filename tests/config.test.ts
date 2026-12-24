@@ -118,6 +118,7 @@ test("脚手架配置不包含已移除的无效字段", () => {
     scaffoldConfig(cwd);
     const written = JSON.parse(readFileSync(join(cwd, ".pi", "pi-compact.json"), "utf8"));
     assert.equal("history" in written, false);
+    assert.equal("autoRecallMode" in written, false);
     assert.equal("proposalsProvisionalOnly" in written.memory, false);
     assert.deepEqual(loadConfig(cwd), DEFAULT_CONFIG);
   } finally {

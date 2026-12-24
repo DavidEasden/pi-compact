@@ -1,14 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ActiveContextSettings, AutoRecallMode, MemorySettings, PiCompactConfig, SessionSummarySettings, WindowSettings } from "./types.ts";
+import type { ActiveContextSettings, MemorySettings, PiCompactConfig, SessionSummarySettings, WindowSettings } from "./types.ts";
 
 export const DEFAULT_CONFIG: PiCompactConfig = {
   enabled: true,
   overrideDefaultCompaction: true,
   summaryMaxChars: 12000,
   autoRecall: true,
-  autoRecallMode: "hint",
   autoRecallMaxChars: 2400,
   recallMaxResults: 3,
   recallMaxChars: 16000,
@@ -31,8 +30,6 @@ export const DEFAULT_CONFIG: PiCompactConfig = {
   },
 };
 
-const AUTO_RECALL_MODES = new Set<AutoRecallMode>(["full", "hint", "off"]);
-
 const configPath = (cwd: string): string => join(cwd, ".pi", "pi-compact.json");
 const globalConfigPath = (): string => join(homedir(), ".pi", "agent", "pi-compact.json");
 
@@ -48,11 +45,6 @@ const optionalPositiveInteger = (value: unknown, maximum: number): number | unde
   return Math.min(value, maximum);
 };
 
-const optionalAutoRecallMode = (value: unknown): AutoRecallMode | undefined => {
-  if (typeof value !== "string" || !AUTO_RECALL_MODES.has(value as AutoRecallMode)) return undefined;
-  return value as AutoRecallMode;
-};
-
 type PartialMemorySettings = Partial<MemorySettings>;
 type PartialWindowSettings = Partial<WindowSettings>;
 type PartialSessionSummarySettings = Partial<SessionSummarySettings>;
@@ -63,7 +55,7 @@ interface PartialConfig {
   overrideDefaultCompaction?: boolean;
   summaryMaxChars?: number;
   autoRecall?: boolean;
-  autoRecallMode?: AutoRecallMode;
+  legacyRecallOff?: boolean;
   autoRecallMaxChars?: number;
   recallMaxResults?: number;
   recallMaxChars?: number;
@@ -83,7 +75,9 @@ const parsePartialConfig = (parsed: Record<string, unknown>): PartialConfig => {
   set("overrideDefaultCompaction", optionalBoolean(parsed.overrideDefaultCompaction));
   set("summaryMaxChars", optionalPositiveInteger(parsed.summaryMaxChars, 100_000));
   set("autoRecall", optionalBoolean(parsed.autoRecall));
-  set("autoRecallMode", optionalAutoRecallMode(parsed.autoRecallMode));
+  // 旧配置只在读取时合并为开关；保留全局与项目配置原有的逐字段覆盖顺序。
+  const legacy = parsed.autoRecallMode;
+  if (legacy === "off" || legacy === "hint" || legacy === "full") partial.legacyRecallOff = legacy === "off";
   set("autoRecallMaxChars", optionalPositiveInteger(parsed.autoRecallMaxChars, 50_000));
   set("recallMaxResults", optionalPositiveInteger(parsed.recallMaxResults, 30));
   set("recallMaxChars", optionalPositiveInteger(parsed.recallMaxChars, 100_000));
@@ -195,7 +189,7 @@ export const loadConfig = (cwd: string): PiCompactConfig => {
     window: { ...DEFAULT_CONFIG.window },
     sessionSummary: { ...DEFAULT_CONFIG.sessionSummary },
   };
-  let explicitAutoRecallMode = false;
+  let legacyRecallOff = false;
   const warnings: string[] = [];
 
   const applyLayer = (path: string, label: string, file: ParsedConfigFile | undefined): void => {
@@ -209,10 +203,7 @@ export const loadConfig = (cwd: string): PiCompactConfig => {
     if (partial.overrideDefaultCompaction !== undefined) merged.overrideDefaultCompaction = partial.overrideDefaultCompaction;
     if (partial.summaryMaxChars !== undefined) merged.summaryMaxChars = partial.summaryMaxChars;
     if (partial.autoRecall !== undefined) merged.autoRecall = partial.autoRecall;
-    if (partial.autoRecallMode !== undefined) {
-      merged.autoRecallMode = partial.autoRecallMode;
-      explicitAutoRecallMode = true;
-    }
+    if (partial.legacyRecallOff !== undefined) legacyRecallOff = partial.legacyRecallOff;
     if (partial.autoRecallMaxChars !== undefined) merged.autoRecallMaxChars = partial.autoRecallMaxChars;
     if (partial.recallMaxResults !== undefined) merged.recallMaxResults = partial.recallMaxResults;
     if (partial.recallMaxChars !== undefined) merged.recallMaxChars = partial.recallMaxChars;
@@ -225,8 +216,7 @@ export const loadConfig = (cwd: string): PiCompactConfig => {
 
   applyLayer(globalPath, globalPath, readConfigLayer(globalPath));
   applyLayer(projectPath, ".pi/pi-compact.json", readConfigLayer(projectPath));
-  // 兼容旧行为：仅配置 autoRecall=false 而没有显式 autoRecallMode 时，模式随之为 off。
-  if (!explicitAutoRecallMode && merged.autoRecall === false) merged.autoRecallMode = "off";
+  if (legacyRecallOff) merged.autoRecall = false;
   if (warnings.length > 0) configWarnings.set(cwd, warnings.join("；"));
   else configWarnings.delete(cwd);
   return merged;

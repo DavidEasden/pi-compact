@@ -26,7 +26,7 @@ const hints = (history: ReturnType<typeof user>[]) => {
   const branch = [...history, user("tail", "…"), checkpoint];
   const manager = {};
   return (prompt: string, context = "") => recallHint({
-    config: { ...DEFAULT_CONFIG, autoRecallMode: "full" }, branch, manager, checkpoint, prompt, context,
+    config: DEFAULT_CONFIG, branch, manager, checkpoint, prompt, context,
   });
 };
 

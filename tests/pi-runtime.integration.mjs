@@ -495,7 +495,158 @@ test("Pi SDK：before_provider_request 观察 provider payload，稳定前缀可
   } finally { h.close(); }
 });
 
-test("Pi SDK：自动提示追加在本轮，重复提问不改前缀也不重复注入，换窗可再提示", async () => {
+const middleQuestion = "只回答第一份记录中间单独一行的字母。";
+const archivedRead = (h, mark) => {
+  const body = "段落\r\n".repeat(1000) + "\r\n" + mark + "\n" + "尾行\r\n".repeat(1000) + "归档结束";
+  h.sm.appendMessage(user("核对归档任务"));
+  const call = h.sm.appendMessage(assistant(toolCall("read", { path: "archive/F1.txt" }, { id: "f1" }), { stopReason: "toolUse" }));
+  const source = h.sm.appendMessage({ role: "toolResult", toolName: "read", toolCallId: "f1", isError: false,
+    content: [{ type: "text", text: body }], timestamp: Date.now() });
+  h.sm.appendMessage(assistant("已查看"));
+  h.sm.appendMessage(user("保留尾部"));
+  h.sm.appendMessage(assistant("好的"));
+  h.sync();
+  return { body, call, source };
+};
+
+// 实际 provider 已将 custom 消息转为文本；不把摘要或仍可见的工具原文计作自动恢复。
+const recovered = (context) => context.messages.flatMap((m) => {
+  const text = m.content?.[0]?.text;
+  if (!text?.startsWith('{"type":"pi-compact-auto-recall"')) return [];
+  assert.ok(text.length <= 2400);
+  return JSON.parse(text).items.filter((item) => item.excerpt);
+});
+
+test("Pi SDK：跨窗口按序号、行号和路径取原文，重开 session、切换分支与撤回不串读", async () => {
+  const config = { sessionSummary: { maxEvidence: 2 }, recallMaxChars: 2048 };
+  const h = await createHarness({ persistent: true, config });
+  let reopened;
+  try {
+    const fork = h.sm.appendMessage(user("核对资料"));
+    const a = archivedRead(h, "A");
+    const original = JSON.stringify(h.sm.getEntry(a.source), null, 2);
+    await h.session.compact();
+    const requests = [];
+    const respond = (context) => { requests.push(recovered(context)); return assistant("已读"); };
+    h.queue(respond);
+    await h.session.prompt(middleQuestion);
+    assert.equal(requests[0].length, 1);
+    assert.equal(requests[0][0].entryId, a.source);
+    assert.match(requests[0][0].excerpt, /\nA\n/);
+    await h.session.compact();
+    assert.equal(h.compactions().length, 2);
+    reopened = await createHarness({ persistent: true, cwd: h.cwd, config });
+    reopened.sm.setSessionFile(h.sm.getSessionFile());
+    reopened.sync();
+    reopened.queue(respond, respond, respond, respond, respond, respond);
+    await reopened.session.prompt("继续");
+    assert.deepEqual(requests[1], requests[0]);
+    await reopened.session.prompt("请取 archive/F1.txt 的末尾");
+    await reopened.session.prompt("请取第一份文件第 1002 行");
+    assert.match(requests[2][0].excerpt, /归档结束$/);
+    assert.match(requests[3][0].excerpt, /\nA\n/);
+    for (const hits of requests) {
+      assert.equal(hits.length, 1);
+      const { entryId, excerpt, textLength, textOffset } = hits[0];
+      assert.equal(entryId, a.source);
+      assert.equal(textLength, a.body.length);
+      assert.equal(excerpt, a.body.slice(textOffset, textOffset + excerpt.length));
+    }
+    const stored = reopened.sm.getBranch().filter((e) => e.customType === "pi-compact-auto-recall");
+    assert.ok(stored.length > 0 && stored.every((e) => !e.content.includes('"excerpt"')));
+    let joined = "";
+    let offset = 0;
+    while (offset != null) {
+      const result = await reopened.tool("pi_compact_recall").execute("q", {
+        action: "read", entryIds: [a.source], raw: true, offset,
+      }, new AbortController().signal);
+      const page = JSON.parse(result.content[0].text);
+      assert.equal(page.offset, joined.length);
+      assert.ok(page.body.length && joined.length < original.length);
+      joined += page.body;
+      offset = page.nextOffset;
+    }
+    assert.equal(joined, original);
+    reopened.sm.appendContextEdit(a.source, null);
+    reopened.sync();
+    await reopened.session.prompt(middleQuestion);
+    assert.deepEqual(requests[4], []);
+    reopened.sm.branch(fork);
+    const b = archivedRead(reopened, "B");
+    await reopened.session.compact();
+    await reopened.session.prompt(middleQuestion);
+    assert.deepEqual(requests[5].map((hit) => hit.entryId), [b.source]);
+    assert.match(requests[5][0].excerpt, /\nB\n/);
+    reopened.sm.appendContextEdit(b.call, { content: "已替换调用" });
+    reopened.sync();
+    await reopened.session.prompt(middleQuestion);
+    assert.deepEqual(requests[6], []);
+    assert.deepEqual([...h.errors, ...reopened.errors], []);
+  } finally { reopened?.close(); h.close(); }
+});
+
+test("Pi SDK：换窗工具续跑继承本轮任务，无需模型调用召回工具", async () => {
+  const h = await createHarness({ config: { sessionSummary: { maxEvidence: 2 } } });
+  try {
+    const { source } = archivedRead(h, "A");
+    let hits;
+    h.queue(assistant(toolCall("pi_compact_new_context", {}, { id: "new-window" }), { stopReason: "toolUse" }),
+      (context) => { hits = recovered(context); return assistant("续跑完成"); });
+    const resumed = untilEvent(h, (event) => event.type === "agent_settled" && h.session.getLastAssistantText() === "续跑完成");
+    await Promise.all([h.session.prompt(middleQuestion), resumed]);
+    assert.deepEqual(hits.map((hit) => hit.entryId), [source]);
+    assert.match(hits[0].excerpt, /\nA\n/);
+    assert.deepEqual(h.errors, []);
+  } finally { h.close(); }
+});
+
+test("Pi SDK：小窗口按本次请求的剩余空间恢复，不因展开原文二次溢出", async () => {
+  for (const contextWindow of [1000, 1200]) {
+    const h = await createHarness({ contextWindow, compaction: { enabled: true, keepRecentTokens: 50 },
+      config: { sessionSummary: { maxEvidence: 2 } } });
+    try {
+      const { source } = archivedRead(h, "A");
+      const requests = [];
+      h.queue((context) => {
+        const size = context.messages.reduce((n, message) => n + estimateTokens(message), 0);
+        requests.push({ size, hits: recovered(context) });
+        return assistant("成功");
+      });
+      await h.session.prompt(middleQuestion);
+      assert.equal(requests.length, 1);
+      const [{ size, hits }] = requests;
+      assert.ok(size <= contextWindow, size + " > " + contextWindow);
+      assert.equal(hits[0].entryId, source);
+      assert.match(hits[0].excerpt, /\nA\n/);
+      assert.deepEqual(h.errors, []);
+    } finally { h.close(); }
+  }
+});
+
+test("Pi SDK：溢出重试没有新用户轮次，也能临时恢复原文而不写入索引", async () => {
+  const h = await createHarness({ contextWindow: 2500, compaction: { enabled: true, keepRecentTokens: 50 },
+    config: { sessionSummary: { maxEvidence: 2 } } });
+  try {
+    const { source } = archivedRead(h, "B");
+    const requests = [];
+    const respond = (context) => {
+      requests.push(recovered(context));
+      const size = context.messages.reduce((n, message) => n + estimateTokens(message), 0);
+      return size > 2500 ? assistant("", { stopReason: "error", errorMessage: "prompt is too long" }) : assistant("成功");
+    };
+    h.queue(respond, respond);
+    await h.session.prompt(middleQuestion);
+    assert.equal(h.session.getLastAssistantText(), "成功");
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0], []);
+    assert.deepEqual(requests[1].map((hit) => hit.entryId), [source]);
+    assert.match(requests[1][0].excerpt, /\nB\n/);
+    assert.equal(h.sm.getBranch().some((e) => e.customType === "pi-compact-auto-recall"), false);
+    assert.deepEqual(h.errors, []);
+  } finally { h.close(); }
+});
+
+test("Pi SDK：自动恢复仅展开请求副本，重复提问不改前缀也不重复注入，换窗可再提示", async () => {
   const payloads = [];
   const h = await createHarness({ persistent: true, config: { sessionSummary: { maxEvidence: 2 } } });
   try {
@@ -520,7 +671,8 @@ test("Pi SDK：自动提示追加在本轮，重复提问不改前缀也不重�
     assert.deepEqual(payloads[1].slice(0, payloads[0].length), payloads[0]);
     assert.deepEqual(payloads[2].slice(0, payloads[1].length), payloads[1]);
     assert.ok(JSON.stringify(payloads[1].at(-1)).includes("pi-compact-auto-recall"));
-    assert.doesNotMatch(JSON.stringify(payloads[1]), /需要回查的历史来源/);
+    assert.equal(recovered({ messages: payloads[1] })[0].excerpt, "TS2345 需要回查的历史来源");
+    assert.doesNotMatch(JSON.stringify(hints()), /需要回查的历史来源/);
     await h.session.compact();
     await h.session.prompt("之前的 TS2345");
     assert.equal(hints().length, 2);

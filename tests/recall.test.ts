@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -201,6 +202,51 @@ test("小预算按实际输出续读，最后一段不越过分页边界", async
       } while (cursor != null);
     }
     assert.deepEqual(seen, entries.map((item) => item.id).reverse());
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("单条 raw 逐段拼接可精确还原 JSON，校验包含详情、思考和非文本块", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-compact-raw-"));
+  try {
+    mkdirSync(join(cwd, ".pi"));
+    writeFileSync(join(cwd, ".pi", "pi-compact.json"), JSON.stringify({ recallMaxChars: 256 }));
+    const entry = { type: "message", id: "e1234567", parentId: "previous", timestamp: "2026-01-01",
+      message: { role: "assistant", content: [{ type: "thinking", thinking: "仅限原始回放" },
+        { type: "text", text: "\r\n\u0000\\\"👋🏽字e\u0301\t".repeat(130) }, { type: "image", mimeType: "image/png", data: "AQID" },
+        { type: "toolCall", name: "read", arguments: { path: "data/文件.md" } }], details: { n: 1 } } };
+    const expected = JSON.stringify(entry, null, 2);
+    const digest = createHash("sha256").update(expected).digest("hex");
+    let tool: any;
+    registerRecall({ registerTool(t: any) { tool = t; }, registerCommand() {} } as any);
+    const ctx = { cwd, sessionManager: { getBranch: () => [entry] } };
+    const get = async (offset?: number) => tool.execute("raw", { action: "read", entryIds: [entry.id], raw: true,
+      offset, rawLimit: offset === 0 ? 1 : 1000 }, undefined, undefined, ctx);
+    let joined = "";
+    let offset: number | undefined = 0;
+    while (offset != null) {
+      const result = await get(offset);
+      assert.ok(result.content[0].text.length <= 256);
+      const page = JSON.parse(result.content[0].text);
+      assert.equal(page.entryId, entry.id);
+      assert.equal(page.rawHash, digest);
+      assert.equal(result.details.rawHash, digest);
+      assert.equal(result.details.nextOffset, page.nextOffset);
+      assert.equal(page.offset, joined.length);
+      assert.equal(page.limit, page.body.length);
+      assert.equal(page.totalChars, expected.length);
+      assert.ok(page.limit > 0);
+      joined += page.body;
+      offset = page.nextOffset;
+      if (offset != null) assert.equal(offset, joined.length);
+    }
+    assert.deepEqual(Buffer.from(joined), Buffer.from(expected));
+    assert.deepEqual(JSON.parse(joined), entry);
+    const past = await get(expected.length + 100);
+    assert.equal(JSON.parse(past.content[0].text).body, "");
+    assert.equal(past.details.nextOffset, undefined);
+    assert.deepEqual(past.details.sourceEntryIds, []);
+    entry.message.details.n++;
+    assert.notEqual((await get()).details.rawHash, digest);
   } finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 

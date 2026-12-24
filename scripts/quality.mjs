@@ -131,12 +131,16 @@ for (let i = 0; i < 10; i++) {
     probe(path);
   }
 }
-// 同一份历史分别测试明确点名和未点名的旧资料。前者应直接可用，后者仍要覆盖真实回查及重发开销。
+// 同一份历史测试路径、序号与无定位线索三种提问；最后一种仍覆盖实际回查及重发开销。
 trace.push(user("older", "按 reports/module-0.json 最后记录的状态继续。"));
 const named = probe("reports/module-0.json");
 assert.equal(named.needsRecall, false);
 trace.pop();
 trace.push(user("unnamed", "按第一份清单最后记录的状态继续。"));
+const referenced = probe("reports/module-0.json");
+assert.equal(referenced.needsRecall, false);
+trace.pop();
+trace.push(user("indirect", "按最初讨论过的那项工作最后记录的状态继续。"));
 const { out, original, needsRecall } = probe("reports/module-0.json");
 assert.equal(needsRecall, true);
 const { same, delta, masked } = out.stats;

@@ -7,7 +7,9 @@ import { deriveFacts, planDerivedEvents } from "./core/derive.ts";
 import { buildHandoff, supplementalEvidence } from "./core/handoff.ts";
 import { buildDetails, checkpointHandoff, renderLedger } from "./core/ledger.ts";
 import { hashRecords, recordsFromProjectedEntries } from "./core/session.ts";
-import { recallHint } from "./core/recall-hint.ts";
+import { AUTO_TYPE, automatic, recallHint, restoreHint } from "./core/recall-hint.ts";
+import { taskPrompt, textContent } from "./core/reference.ts";
+import { RESUME_CONTEXT_TYPE } from "./new-context.ts";
 import { runtimeStats, trackUsage, trackWindow } from "./core/runtime-stats.ts";
 import { appendMemoryEvents, contentHash, loadMemories, memoryLogPath, memoryReader, readWindowEvents, withMemoryLogLock, withWindowLogLock } from "./core/store.ts";
 import type { MemoryEventInput } from "./core/store.ts";
@@ -17,14 +19,16 @@ import { appendSessionSummary, latestBranchSummary, renderSessionSummary, sessio
 import type { SessionSummaryEvent } from "./core/summary.ts";
 import type { SessionEntryLike } from "./types.ts";
 
-// SDK 根入口会静态加载 CLI、UI 和模型模块；优先只加载宿主本身使用的 session-manager 实现。
+// SDK 根入口会静态加载 CLI、UI 和模型模块；优先只加载宿主的投影与估算实现。
 // 虚拟模块/编译版运行时不支持 import.meta.resolve，且 npm 安装的扩展未必带 peer 依赖；
 // 因此解析失败时回退到宿主注入的 SDK 入口，仍失败则退化为不可用的投影，避免阻止 Pi 启动。
-type ProjectionModule = typeof import("@earendil-works/pi-coding-agent");
+type ProjectionModule = Pick<typeof import("@earendil-works/pi-coding-agent"), "buildSessionProjection" | "estimateTokens">;
 const loadProjectionModule = async (): Promise<ProjectionModule> => {
   try {
     const sdkEntry = import.meta.resolve("@earendil-works/pi-coding-agent");
-    return await import(new URL("./core/session-manager.js", sdkEntry).href);
+    const { buildSessionProjection } = await import(new URL("./core/session-manager.js", sdkEntry).href);
+    const { estimateTokens } = await import(new URL("./core/compaction/compaction.js", sdkEntry).href);
+    return { buildSessionProjection, estimateTokens };
   } catch {
     return await import("@earendil-works/pi-coding-agent");
   }
@@ -380,23 +384,38 @@ const fallbackCheckpoint = (reason: string, keptEntryId: string, tokensBefore: n
 });
 
 export const registerHooks = (pi: ExtensionAPI): void => {
-  // 只替换本次请求的工具文本，不改系统消息、工具声明或原始会话。
+  // 只替换本次请求中的工具文本与历史索引副本，不改系统消息、工具声明或原始会话。
   pi.on("context_with_system", (event, ctx) => {
     const config = loadConfig(ctx.cwd);
-    // 预算太小时，连单条原文的分段元数据也未必放得下。
-    if (!config.enabled || !config.activeContext.enabled || config.recallMaxChars < 256
-      || !event.messages.some((message) => message.role === "toolResult")) return;
+    if (!config.enabled) return;
+    const active = config.activeContext.enabled && config.recallMaxChars >= 256
+      && event.messages.some((message) => message.role === "toolResult");
+    const recover = automatic(config)
+      && event.messages.some((message) => message.role === "compactionSummary" || (message.role === "custom" && message.customType === AUTO_TYPE));
+    if (!active && !recover) return;
     try {
-      if (!pi.getActiveTools().includes("pi_compact_recall")) return;
       const branch = ctx.sessionManager.getBranch();
       if (!Array.isArray(branch) || !branch.length) return;
-      const projection = buildSessionProjection(branch);
-      const result = projectActiveContext(event.messages, projection.entries, config.activeContext, config.recallMaxChars);
-      if (result.messages === event.messages) return;
-      if (config.debug) console.log(`[pi-compact] active-context: ${JSON.stringify(result.stats)}`);
-      return { messages: result.messages };
+      const lineage = branch as SessionEntryLike[];
+      let messages = event.messages;
+      // 预算太小时，连单条原文的分段元数据也未必放得下。
+      if (active && pi.getActiveTools().includes("pi_compact_recall")) {
+        const projection = buildSessionProjection(branch);
+        const result = projectActiveContext(messages, projection.entries, config.activeContext, config.recallMaxChars, lineage);
+        if (config.debug && result.messages !== messages) console.log(`[pi-compact] active-context: ${JSON.stringify(result.stats)}`);
+        messages = result.messages;
+      }
+      if (recover && projectionModule?.estimateTokens && ctx.model?.contextWindow) {
+        const trigger = messages.filter((message) => message.role === "user" ||
+          (message.role === "custom" && message.customType === RESUME_CONTEXT_TYPE)).at(-1);
+        const prompt = trigger?.role === "user" ? textContent(trigger) : "继续";
+        // 换窗后宿主 usage 可能为空。按实际投影计入系统和工具声明，并为消息包装留余量。
+        const used = messages.reduce((sum, message) => sum + projectionModule.estimateTokens(message), 0);
+        const remaining = ctx.model.contextWindow - used - 48;
+        messages = restoreHint(messages, ctx.sessionManager, lineage, config, taskPrompt(prompt, lineage), remaining);
+      }
+      if (messages !== event.messages) return { messages };
     } catch {
-      // 投影不可用时保留原文。
       if (config.debug) console.log("[pi-compact] active-context: 无法核对来源，保留原文");
     }
   });
@@ -491,11 +510,13 @@ export const registerHooks = (pi: ExtensionAPI): void => {
 
     // 用户相关提示只追加在本轮，不参与稳定系统提示的缓存键。命中渲染缓存时也要执行门控。
     const appendHint = (context: string) => {
-      if (!sessionId || !lastPiCompactEntry || lastCompaction !== lastPiCompactEntry
-        || event.messageType !== "user" || typeof event.prompt !== "string") return;
+      if (!sessionId || !lastPiCompactEntry || lastCompaction !== lastPiCompactEntry) return;
+      const resume = event.messageType === "custom" && event.message?.customType === RESUME_CONTEXT_TYPE;
+      if (!resume && (event.messageType !== "user" || typeof event.prompt !== "string")) return;
       try {
+        const prompt = taskPrompt(resume ? "继续" : event.prompt, branch);
         const message = recallHint({
-          manager: ctx.sessionManager, branch, checkpoint: lastPiCompactEntry, config, prompt: event.prompt, context,
+          manager: ctx.sessionManager, branch, checkpoint: lastPiCompactEntry, config, prompt, context,
         });
         if (!message) return;
         runtimeStats.recall.injected++;

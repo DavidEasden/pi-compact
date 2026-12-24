@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CONFIG } from "../config.ts";
-import type { ActiveContextSettings, MessageLike } from "../types.ts";
+import type { ActiveContextSettings, MessageLike, SessionEntryLike } from "../types.ts";
 import { messageText } from "./content.ts";
 import { activeTaskMatcher } from "./focus.ts";
+import { readAt, readOrdinal, taskPrompt, textContent } from "./reference.ts";
 import { encodeHistoryData, isCheckOutput } from "./handoff.ts";
 
 interface Projection {
@@ -145,7 +146,8 @@ const replacements = (rows: Observation[], settings: ActiveContextSettings, mask
 const REPLAY_HORIZON = 8;
 
 const planMasking = (messages: readonly MessageLike[], rows: Observation[], turnStarts: number[],
-  settings: ActiveContextSettings, baseline: Map<Observation, Replacement>, recallMaxChars: number) => {
+  settings: ActiveContextSettings, baseline: Map<Observation, Replacement>, recallMaxChars: number,
+  entries: readonly Projection[], branch?: readonly SessionEntryLike[]) => {
   const { batchSize, keepRecent, targetChars } = settings;
   const closed = Math.floor((turnStarts.length - keepRecent) / batchSize) * batchSize;
   if (!settings.mask || closed < batchSize) return baseline;
@@ -154,14 +156,18 @@ const planMasking = (messages: readonly MessageLike[], rows: Observation[], turn
   const total = settled.reduce((sum, row) => sum + size(row, baseline), 0);
   if (total <= targetChars) return baseline;
 
-  const matches = activeTaskMatcher(messages);
+  const latest = messages.filter((msg) => msg.role === "user").at(-1);
+  const prompt = taskPrompt(textContent(latest), branch ?? []);
+  const matches = activeTaskMatcher(prompt);
+  const ordinal = readOrdinal(prompt);
+  const referenced = ordinal == null ? undefined : readAt(branch ?? entries.map((item) => item.sourceEntry), ordinal, prompt);
   const masked = new Map<Observation, Replacement>();
   let end = 0;
   let projected = total;
   let largest = 0;
   for (const row of settled) {
     if (row.turn > closed || (row.turn > end && projected <= targetChars)) break;
-    if (matches?.(row.args, row.text)) continue;
+    if (row.entryId === referenced || matches?.(row.args, row.text)) continue;
     const pointer = replacement(row, "masked", { chars: row.text.length });
     if (!pointer) continue;
     end = Math.ceil(row.turn / batchSize) * batchSize;
@@ -195,13 +201,13 @@ const planMasking = (messages: readonly MessageLike[], rows: Observation[], turn
 /** 只依赖本轮可见消息，不跨分支缓存快照。 */
 export const projectActiveContext = <T extends { role: string }>(
   messages: T[], entries: readonly Projection[], settings: ActiveContextSettings,
-  recallMaxChars = DEFAULT_CONFIG.recallMaxChars,
+  recallMaxChars = DEFAULT_CONFIG.recallMaxChars, branch?: readonly SessionEntryLike[],
 ) => {
   const stats = { same: 0, delta: 0, masked: 0, savedChars: 0 };
   if (!settings.enabled) return { messages, stats };
   const { rows, turnStarts } = observations(messages as MessageLike[], entries, settings.minChars);
   const baseline = replacements(rows, settings);
-  const changes = planMasking(messages, rows, turnStarts, settings, baseline, recallMaxChars);
+  const changes = planMasking(messages, rows, turnStarts, settings, baseline, recallMaxChars, entries, branch);
   if (!changes.size) return { messages, stats };
   const output = messages.slice();
   for (const [row, { kind, text }] of changes) {

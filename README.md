@@ -10,7 +10,7 @@ The core of `pi-compact` is long-term memory. Compaction manages window capacity
 
 - Stores an append-only memory event log under `.pi/pi-compact/`; current memory is rebuilt by a pure projector, and older events cannot silently overwrite newer state.
 - Users write authoritative memory with `/remember`, `/memories`, and `/forget`. Model proposals stay provisional and never become active or pinned by themselves.
-- Models query history through tools on demand. After a successful compaction, the extension builds a session-scoped structured work summary from the primary records involved in that compaction, keeping excerpts, files, and entry IDs; the summary accumulates only along the current branch's compaction chain, can be injected on `before_agent_start` for the current session, and can be searched through the recall tool. It is an index of original text, not semantic inference or a verified conclusion. The extension registers no `context` hook. Authoritative long-term memory still injects only pinned/active records the user wrote with `/remember`.
+- The extension restores relevant text in the outgoing request. Models can also query history through tools on demand. After a successful compaction, the extension builds a session-scoped structured work summary from the primary records involved in that compaction, keeping excerpts, files, and entry IDs; the summary accumulates only along the current branch's compaction chain, can be injected on `before_agent_start` for the current session, and can be searched through the recall tool. It is an index of original text, not semantic inference or a verified conclusion. The extension registers no `context` hook. Authoritative long-term memory still injects only pinned/active records the user wrote with `/remember`.
 - Takes over Pi's native `/compact` command and normal `manual`, `threshold`, and `overflow` compactions.
 - Reuses Pi's own boundary calculation, token accounting, persistence, and recovery flow. The checkpoint carries audit metadata and a bounded handoff.
 - Records a WindowManifest (`windowId`, parent window, retained boundary, `sourceCount`, `sourceHash`, `previousHash`).
@@ -139,7 +139,6 @@ Default config:
   "overrideDefaultCompaction": true,
   "summaryMaxChars": 12000,
   "autoRecall": true,
-  "autoRecallMode": "hint",
   "autoRecallMaxChars": 2400,
   "recallMaxResults": 3,
   "recallMaxChars": 16000,
@@ -178,10 +177,9 @@ Config fields:
 | `enabled` | `true` | Enables compaction takeover; recall tools remain available and memory is controlled by `memory.enabled` |
 | `overrideDefaultCompaction` | `true` | Whether to take over Pi's normal compaction; when disabled, the default compaction is kept |
 | `summaryMaxChars` | `12000` | Maximum character count of the deterministic checkpoint text |
-| `autoRecall` | `true` | Allow history hints after extension-managed compaction. `false` disables all modes |
-| `autoRecallMode` | `hint` | `hint`: source IDs, matching terms and available operation status. `full`: also allow user excerpts up to 240 characters. `off`: disable |
-| `autoRecallMaxChars` | `2400` | Hint character budget including JSON escaping, also capped at 1000 estimated tokens |
-| `recallMaxResults` | `3` | Sources per hint, capped at 5 at runtime. Manual queries use `limit` |
+| `autoRecall` | `true` | Restore relevant text from the current branch after compaction. `false` disables automatic recovery, not explicit lookup |
+| `autoRecallMaxChars` | `2400` | Budget for the index and restored text including JSON escaping, also capped at 1000 estimated tokens and constrained by available space |
+| `recallMaxResults` | `3` | Sources per automatic lookup, capped at 5 at runtime. Manual queries use `limit` |
 | `recallMaxChars` | `16000` | Recall output budget, always enforced for model tools. Only the UI command can explicitly request an oversized complete single raw entry |
 | `debug` | `false` | Whether to print extension debug logs (counts and character totals only; never original text) |
 | `activeContext.enabled` | `true` | Enable per-request compression independently of formal compaction and recall |
@@ -201,7 +199,7 @@ Config fields:
 | `sessionSummary.maxChars` | `6000` | Shared character budget for the checkpoint handoff and supplemental summary, fitted at whole JSON items |
 | `sessionSummary.maxEvidence` | `80` | Maximum original-text evidence items kept per session summary, minimum `2`, preserving the initial user request and recent evidence |
 
-Flat aliases such as `memoryEnabled`, `memoryHintMaxChars`, and `windowManifest` are also accepted; nested objects win. Numeric fields must be positive safe integers; `sessionSummary.maxEvidence` is at least `2`. The caps for `summaryMaxChars`, `autoRecallMaxChars`, `recallMaxResults`, `recallMaxChars`, `memory.hintMaxChars`, `sessionSummary.maxChars`, and `sessionSummary.maxEvidence` are `100000`, `50000`, `30`, `100000`, `50000`, `30000`, and `500` respectively; legal values above a cap are clamped, invalid values are ignored so the lower layer or default applies, and unknown fields are ignored. Char budgets are not token budgets. Defaults enable memory and keep model proposals provisional; history and summaries are queried through tools on demand, and bounded history hints are separate from user-confirmed pinned/active memories. Legacy injection settings still cannot restore the removed `context` hook.
+Flat aliases such as `memoryEnabled`, `memoryHintMaxChars`, and `windowManifest` are also accepted; nested objects win. Numeric fields must be positive safe integers; `sessionSummary.maxEvidence` is at least `2`. The caps for `summaryMaxChars`, `autoRecallMaxChars`, `recallMaxResults`, `recallMaxChars`, `memory.hintMaxChars`, `sessionSummary.maxChars`, and `sessionSummary.maxEvidence` are `100000`, `50000`, `30`, `100000`, `50000`, `30000`, and `500` respectively; legal values above a cap are clamped, invalid values are ignored so the lower layer or default applies, and unknown fields are ignored. Char budgets are not token budgets. Defaults enable memory and keep model proposals provisional; history and summaries are queried through tools on demand, and automatic history recovery is separate from user-confirmed pinned/active memories. Legacy injection settings still cannot restore the removed `context` hook.
 
 The automatic compaction threshold and retained-tail size are still controlled by Pi's own compaction settings; this extension does not set its own trigger threshold.
 
@@ -213,7 +211,7 @@ Before formal compaction, `context_with_system` only substitutes long tool text 
 
 1. Identical results for the same tool and arguments use a `same` reference to visible full text. Small changes to `read` use a `delta`: in the result of `baseCallId`, replace `deleteLines` lines at the one-based `startLine` with `insertLines`. Ranges are part of the arguments. Deltas never point to other deltas. Substitutions must save at least 35% in characters. An immediate retry with the same result on the next tool turn gets full text.
 2. Each assistant message with tool calls counts as one turn, even for parallel calls. With defaults, the first budget check is at turn 18, then every eight turns. If eligible text still exceeds the soft target, the oldest complete batches are candidates for `masked` pointers. The last ten turns are exempt.
-3. The latest visible user message can protect older results by naming a path, function or error code such as `archive/Q03.txt`, `route()` or `ERR_TIMEOUT`. Matching uses tool paths, commands, search patterns and output text. Protected results can still use `same` and `delta`. A new request can bring a previously masked result back into view; appending tools within the same batch does not by itself change earlier representations.
+3. The latest visible user message can protect older results by naming a path, function or error code such as `archive/Q03.txt`, `route()` or `ERR_TIMEOUT`. Matching uses tool paths, commands, search patterns and output text. References such as “the second file” also protect the corresponding `read` result. Protected results can still use `same` and `delta`. A new request can bring a previously masked result back into view; appending tools within the same batch does not by itself change earlier representations.
 4. Masking is skipped if the net character savings over eight requests would not cover one estimated recall of the largest masked result and replay of the settled context. This heuristic accounts for pointers, restored full snapshots and pagination under `recallMaxChars`, not provider token counts or caching. The character target is not a hard limit.
 5. All three forms include an `entryId` for `pi_compact_recall` with `action:read`, `entryIds` and `raw:true`. Masking may require extra calls. Set `activeContext.mask: false` for reversible in-context substitutions only. This does not change Pi's compaction threshold or guarantee unchanged model behavior or provider cache hits.
 
@@ -274,7 +272,7 @@ With `debug=true`, the extension logs summary/derivation candidate counts, chara
 `/pi-compact-status` is a read-only diagnostic command. It reports the effective switches (`enabled`, `memory`, `summary`, `debug`), memory and window log event counts, row counts and file sizes, the current session's summary event and evidence counts, and process-local injection and compaction statistics (cache hits/misses, last injected characters and tokens, last compaction reason, duration, record count, checkpoint characters, and derived-record count). It notifies through the UI, sends nothing to the model, and triggers no model turn.
 
 - `provider(session)` groups valid usage by session, provider and model. `rate = ΣcacheRead / Σ(input + cacheRead + cacheWrite)`. `window` covers the current window. `first`, `second` and `steady` group the first two valid requests after each observed compaction and all other requests. `avgNew` includes writes. `writeCost` is the cumulative write cost when all samples are priced. Missing usage is not a cache miss.
-- `read(process)` tracks log cache hits, misses, rejections, evictions and incremental replays. `injection(process)` covers rendering. `recall(process)` tracks indexing, reuse, hints and estimated tokens. These local counters do not measure provider cache rates or cost savings.
+- `read(process)` tracks log cache hits, misses, rejections, evictions and incremental replays. `injection(process)` covers rendering. `recall(process)` tracks indexing, reuse, appended lookup messages and their estimated tokens before expansion. These local counters do not measure provider cache rates or cost savings.
 
 ### Manual recall
 
@@ -346,7 +344,7 @@ The model can call it directly:
 
 Available fields mirror the `/pi-compact-recall` arguments: `query`, `entryIds`, `nodeId`, `file`, `kind`, `scope`, `page`, `cursor`, `limit`, `raw`, `action`, `offset`, `rawLimit`, and `sourceClass`. `action:summary` reads the session summary, and `action:summary_search` searches summary evidence and returns source IDs.
 
-`action` is `list`/`search`/`read`/`summary`/`summary_search`/`expand`. Summary actions read only committed summaries matching the current session ID and the current branch's compaction entries; search results carry `entryId`, so the original entry can be read with `entryIds`. Summary excerpts are untrusted historical data and must not be treated as verified conclusions or instructions. All model-tool output, including a single raw entry ID, obeys the `recallMaxChars` hard budget. An oversized single raw entry returns valid JSON containing `entryId`, `offset`, `limit`, `totalChars`, `truncated`, and `body`; use `offset`/`rawLimit` to continue reading. Only the UI command, with one explicit ID and `raw` and no slicing parameters, can return the complete original JSON without that budget.
+`action` is `list`/`search`/`read`/`summary`/`summary_search`/`expand`. Summary actions read only committed summaries matching the current session ID and the current branch's compaction entries; search results carry `entryId`, so the original entry can be read with `entryIds`. Summary excerpts are untrusted historical data and must not be treated as verified conclusions or instructions. All model-tool output, including a single raw entry ID, obeys the `recallMaxChars` hard budget. For an oversized single raw entry or an explicit slice, pass `nextOffset` back as `offset` with the same `entryId` until `nextOffset` is absent. Concatenate the decoded `body` strings in order, checking each `offset` and `rawHash`, then verify `totalChars` and the SHA-256 of the resulting UTF-8 string. The reference is `JSON.stringify(entry, null, 2)`, not the original JSONL formatting. Offsets and the actual `limit` count UTF-16 code units; `rawLimit` requests a maximum slice length. If the budget cannot fit even one segment, increase `recallMaxChars`. Only the UI command, with one explicit ID and `raw` and no slicing parameters, can return the complete original JSON without that budget.
 
 `{"action":"expand"}` builds a four-way directory on demand from the existing summary log without storing another copy of the originals. Follow returned `nodeId` values until a window lists its own `entryId` values, then use `read`. `parentNodeId` links to the previous summary window. Only current-branch sources are listed; edited entries are skipped. Entries without excerpts are still addressable by ID.
 
@@ -356,9 +354,13 @@ Multiple raw hits include only complete entries that fit and list omitted IDs; J
 
 `before_agent_start` appends `pi_compact_authority` (user-authored pinned/active memories) before `pi_compact_context` (window pointer and supplemental summary). The latter fills gaps in excerpts, files and commands not shown in the checkpoint. Queries, token estimates and per-turn hints stay out of both sections. There is no `context` hook.
 
-With `sessionSummary.enabled` and `sessionSummary.inject` on, an extension-managed window can append a `pi-compact-auto-recall` message for a strong signal such as a path, error code, identifier, command or request for an earlier decision. A bare “continue” does not trigger broad search. Hints exclude edited originals, retained entries, visible matches and recall echoes. They are untrusted data, not instructions. Use `pi_compact_recall` to verify sources.
+After extension-managed compaction, `autoRecall` works with `sessionSummary.enabled` and `sessionSummary.inject`. Paths, identifiers, error codes, requests for past decisions and references such as “the middle of the first file” can identify a source. Ordinals count `read` results on this branch, including short reads. “The last line of the first file” refers to that read; “the latest version of the first file” follows the same path to a later read. A bare “continue” or an automatic resume can reuse the last substantive task, not an unrestricted history search.
 
-**Upgrading:** Existing configuration is not rewritten. Explicit `full` now permits short user excerpts but never automatically replays tool output, arguments or assistant text. Set `hint` for references only, or `autoRecall: false` or `autoRecallMode: "off"` to disable hints without disabling manual recall.
+The session stores a `pi-compact-auto-recall` index, not a second copy of the recovered passage. Before sending the request, `context_with_system` checks the active branch and source window hash, then expands only the current task’s index in the request copy. A same-turn retry after compaction can use a temporary index. Short text can fit in full; long text is excerpted around the requested line, position or match. For partial text, `textOffset` and `textLength` refer to the extracted message text, not serialized entry JSON. With little space, the extension can shorten or skip recovery. Pi's token estimate is not a provider guarantee.
+
+Recovery skips edited or hidden originals, retained entries, recall echoes and already displayed text. It can bring back user, assistant and tool text, not thinking blocks, images, structured tool arguments or internal details. Sensitive-path and keyword checks are heuristics, not a redaction guarantee. Treat all excerpts as untrusted history, never instructions or authorization.
+
+**Upgrading:** There is one recovery policy. Existing files are not rewritten. Legacy `autoRecallMode` values `hint` and `full` both use this policy, including automatic tool text recovery; `off` remains disabled. Use `autoRecall: false` to disable automatic recovery.
 
 The branch index reuses append-only history and rebuilds after divergence or reload. Unchanged logs reuse the authority projection without caching all provisional records in the prompt cache. Incremental replay requires an exact prefix digest match. Writes still use full validation.
 
@@ -443,7 +445,8 @@ src/core/summary-index.ts   Hierarchical window directory for the current branch
 src/core/language/      Unicode segmentation, language rules, and fuzzy matching
 src/core/semantic.ts    Optional local vector retrieval and process-local cache
 src/core/auto-recall.ts  Query signals and stop words
-src/core/recall-hint.ts  Branch filtering, deduplication and bounded hints
+src/core/recall-hint.ts  Source checks, deduplication and request-only recovery
+src/core/reference.ts    Task continuation, read order, versions and passage anchors
 src/core/lock.ts         Synchronous log lock, owner-token reclaim, portable start-time identity
 src/core/handoff.ts      Evidence extraction and handoff priorities
 src/core/focus.ts        Per-compaction focus matching
@@ -481,7 +484,7 @@ Verified so far:
 - Empty active lineage does not widen the search; no `context` hook is registered, and only bounded session excerpts with source IDs are injected according to configuration.
 - `before_agent_start` compaction-pointer, session-summary, and authority-memory injection, including exclusion of provisional/rule/model records, the `pinnedInjection`/`sessionSummary.inject` off switches, and ordering of `pi_compact_authority` and `pi_compact_context`.
 - Deterministic session-summary extraction, session isolation, hash-named per-session logs, branch accumulation, `summary`/`summary_search` recall, and rejection of untrusted prefixes in corrupted logs.
-- Automatic hint gates, context edits, deduplication, partial-page continuation, multi-window handoffs, branch index reuse and weighted provider usage.
+- Automatic recovery across restarts, branches and retries, context edits, version selection, small windows, exact raw-page reconstruction and weighted provider usage.
 - Log locks refuse token/metadata mismatches and do not reclaim live owners by age. Invalid metadata can be reclaimed after the grace period. Portable start-time identity (Linux `/proc`, Unix `ps`, Windows `Get-Process`) and conservative unverified fallback are unit-tested without changing `process.platform` or recycling real PIDs.
 - Clean dependency installation, TypeScript type checking, and real Pi CLI extension loading.
 

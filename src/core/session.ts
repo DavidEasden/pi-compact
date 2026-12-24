@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { HISTORY_TOOL } from "./handoff.ts";
+import { hashText } from "./jsonl.ts";
 import { normalizeText, normalizeWords } from "./language/text.ts";
 import { weakMatcher } from "./language/fuzzy.ts";
 import { runtimeStats } from "./runtime-stats.ts";
@@ -345,18 +346,19 @@ export const recordsForEntryIds = (records: HistoryRecord[], ids: string[]): His
   return records.filter((record) => wanted.has(record.entryId));
 };
 
+/** 分段偏移量指向相同的完整 JSON 字符串，而非二次转义后的传输文本。 */
+export const rawSegment = (entryId: string, full: string, offset: number, limit: number, rawHash = hashText(full)) => {
+  const body = full.slice(offset, offset + limit);
+  const end = offset + body.length;
+  return {
+    entryId, offset, limit: body.length, totalChars: full.length, rawHash,
+    truncated: offset > 0 || end < full.length,
+    nextOffset: body.length && end < full.length ? end : undefined, body,
+  };
+};
+
 export const rawEntryText = (record: HistoryRecord, options?: { offset?: number; limit?: number }): string => {
   const full = JSON.stringify(record.raw, null, 2);
   if (options?.offset == null && options?.limit == null) return full;
-  const offset = Math.max(0, options?.offset ?? 0);
-  const limit = options?.limit;
-  const body = limit == null ? full.slice(offset) : full.slice(offset, offset + Math.max(0, limit));
-  return JSON.stringify({
-    entryId: record.entryId,
-    offset,
-    limit: limit ?? null,
-    totalChars: full.length,
-    truncated: offset > 0 || offset + body.length < full.length,
-    body,
-  }, null, 2);
+  return JSON.stringify(rawSegment(record.entryId, full, Math.max(0, options.offset ?? 0), Math.max(0, options.limit ?? full.length)));
 };
