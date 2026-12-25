@@ -228,7 +228,7 @@ export const reclaimLock = (path: string, expected: LockInfo | undefined): void 
   }
 };
 
-const acquireLock = (path: string): void => {
+const acquireLock = (path: string, wait: boolean): void => {
   const held = heldLocks.get(path);
   if (held) {
     held.depth += 1;
@@ -237,6 +237,7 @@ const acquireLock = (path: string): void => {
   const token = `${process.pid}:${randomUUID()}`;
   const timeoutMs = lockTimeoutMs();
   const deadline = Date.now() + timeoutMs;
+  let attemptedRecovery = false;
   const startTimeCache = new Map<number, string | undefined>();
   const startTimeOf = (pid: number): string | undefined => {
     if (startTimeCache.has(pid)) return startTimeCache.get(pid);
@@ -256,6 +257,9 @@ const acquireLock = (path: string): void => {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
         throw new Error(`pi-compact: 无法创建日志锁 ${path}：${(error as Error).message}`);
       }
+      // 自动写入不休眠，也不为占用中的锁启动外部身份查询；只允许一次即时恢复。
+      if (!wait && attemptedRecovery) throw new Error("日志锁繁忙，跳过本次自动写入");
+      attemptedRecovery = true;
       const info = readLockInfo(path);
       if (info === undefined) {
         // 无法解析的锁文件没有可验证的持有者，多为创建后、写入 metadata 前崩溃留下的空文件。
@@ -268,12 +272,13 @@ const acquireLock = (path: string): void => {
             // 回收失败（如权限问题）则继续等待，由超时兜底。
           }
         }
-      } else if (isRecoverableLock(path, info, { startTime: startTimeOf })) {
+      } else if (isRecoverableLock(path, info, { startTime: wait ? startTimeOf : () => undefined })) {
         reclaimLock(path, info);
       }
     } finally {
       if (fd !== undefined) closeSync(fd);
     }
+    if (!wait) continue;
     if (Date.now() >= deadline) {
       throw new Error(`pi-compact: 获取日志锁超时（${timeoutMs}ms）：${path}，所有者 metadata 无法验证或锁仍被持有，本次写入未完成`);
     }
@@ -291,10 +296,10 @@ const releaseLock = (path: string): void => {
 };
 
 /** 保护单个日志文件完整事务；finally 释放，异常向上抛出，不静默吞写。 */
-export const withLogLock = <T>(logPath: string, fn: () => T): T => {
+export const withLogLock = <T>(logPath: string, fn: () => T, wait = true): T => {
   const lockPath = `${logPath}.lock`;
   ensureDir(dirname(lockPath));
-  acquireLock(lockPath);
+  acquireLock(lockPath, wait);
   try {
     return fn();
   } finally {

@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { DEFAULT_CONFIG } from "../config.ts";
 import type { ActiveContextSettings, MessageLike, SessionEntryLike } from "../types.ts";
 import { messageText } from "./content.ts";
+import { rawSegment } from "./session.ts";
 import { activeTaskMatcher } from "./focus.ts";
 import { initialTaskReads, readAt, readOrdinal, taskPrompt, textContent } from "./reference.ts";
 import { encodeHistoryData, isCheckOutput } from "./handoff.ts";
@@ -15,6 +16,7 @@ interface Observation {
   index: number;
   turn: number;
   entryId: string;
+  source: Projection["sourceEntry"];
   callId: string;
   read: boolean;
   args: Record<string, unknown>;
@@ -39,7 +41,7 @@ export const lineDelta = (before: string, after: string) => {
 
 // 当前请求与宿主投影必须能一一对应。其他扩展删改过的消息不能借原始 ID 还原。
 const observations = (messages: readonly MessageLike[], entries: readonly Projection[], minChars: number) => {
-  const sources = new Map<string, { entryId: string; result: MessageLike }>();
+  const sources = new Map<string, { entry: Projection["sourceEntry"]; result: MessageLike }>();
   const calls = new Map<string, unknown>();
   const excluded = new Set<string>();
   for (const { sourceEntry, messages: projected } of entries) {
@@ -56,7 +58,7 @@ const observations = (messages: readonly MessageLike[], entries: readonly Projec
       }
     } else if (msg.role === "toolResult" && msg.toolCallId) {
       if (edited || sources.has(msg.toolCallId)) excluded.add(msg.toolCallId);
-      sources.set(msg.toolCallId, { entryId: sourceEntry.id, result: msg });
+      sources.set(msg.toolCallId, { entry: sourceEntry, result: msg });
     }
   }
 
@@ -100,7 +102,7 @@ const observations = (messages: readonly MessageLike[], entries: readonly Projec
     if (read && (typeof args.path !== "string" || !args.path || INSTRUCTIONS.test(args.path))) continue;
     if (call.name === "bash" && (typeof args.command !== "string" || isCheckOutput(args.command, part.text))) continue;
     // 参数含路径、offset、limit；即便同一文件，也不能把不同区间当成同一快照。
-    rows.push({ index, turn: turnStarts.length, callId: id, entryId: source.entryId, read, args,
+    rows.push({ index, turn: turnStarts.length, callId: id, entryId: source.entry.id, source: source.entry, read, args,
       key: JSON.stringify([call.name, args]), text: part.text });
   }
   return { rows: rows.filter((row) => !excluded.has(row.callId)), turnStarts };
@@ -145,9 +147,59 @@ const replacements = (rows: Observation[], settings: ActiveContextSettings, mask
 // 用字符估算一次原文回查和重发，按八次请求分摊。只看已结算前缀，批内追加工具不改变旧决策。
 const REPLAY_HORIZON = 8;
 
+interface CacheModel {
+  provider: string;
+  id: string;
+  cost?: { input: number; cacheRead: number };
+}
+
+// 从已结算前缀取最近四个同模型样本。无完整计数或少于两次请求时不假设缓存收益。
+const cacheBenefit = (messages: readonly MessageLike[], end: number, model?: CacheModel) => {
+  if (!model) return 0;
+  let read = 0, total = 0, samples = 0;
+  for (let i = end - 1; i >= 0 && samples < 4; i--) {
+    const msg = messages[i];
+    if (msg.role !== "assistant") continue;
+    if (msg.provider !== model.provider || msg.model !== model.id) break;
+    const usage = msg.usage as { input: number; cacheRead: number; cacheWrite: number } | undefined;
+    if (!usage) continue;
+    const { input, cacheRead, cacheWrite } = usage;
+    if (![input, cacheRead, cacheWrite].every((n) => Number.isSafeInteger(n) && n >= 0) || !(input + cacheRead + cacheWrite)) continue;
+    total += input + cacheRead + cacheWrite;
+    read += cacheRead;
+    samples++;
+  }
+  if (samples < 2 || !read) return 0;
+  const price = model.cost;
+  // 价格未知时只把未命中部分当作确定收益；不把估算解释为账单。
+  const ratio = price && price.input > 0 && price.cacheRead >= 0 ? Math.min(1, price.cacheRead / price.input) : 0;
+  return (read / total) * (1 - ratio);
+};
+
+// 只缓存不可变来源的长度，不复制正文。完整 raw 包含 entry 外壳、详情和 JSON 转义，
+// 分段时还要对 body 二次转义，并给每一页留足哈希、偏移及跨页代理对的空间。
+const rawSizes = new WeakMap<object, { full: number; escaped: number }>();
+const replayCost = (row: Observation, budget: number, prefix: number) => {
+  let size = rawSizes.get(row.source);
+  if (!size || (size.full > budget && !size.escaped)) {
+    try {
+      const text = JSON.stringify(row.source, null, 2);
+      size = { full: text.length, escaped: text.length > budget ? JSON.stringify(text).length - 2 : 0 };
+      rawSizes.set(row.source, size);
+    } catch { return Infinity; }
+  }
+  if (size.full <= budget) return prefix + size.full;
+  const max = size.full;
+  const header = JSON.stringify({ ...rawSegment(row.entryId, "", max, 0, "0".repeat(64)),
+    totalChars: max, nextOffset: max, limit: max }).length + 12;
+  if (header >= budget) return Infinity;
+  const pages = Math.ceil(size.escaped / (budget - header));
+  return pages * (prefix + header) + size.escaped + budget * pages * (pages - 1) / 2;
+};
+
 const planMasking = (messages: readonly MessageLike[], rows: Observation[], turnStarts: number[],
   settings: ActiveContextSettings, baseline: Map<Observation, Replacement>, recallMaxChars: number,
-  entries: readonly Projection[], branch?: readonly SessionEntryLike[]) => {
+  entries: readonly Projection[], branch?: readonly SessionEntryLike[], model?: CacheModel) => {
   const { batchSize, keepRecent, targetChars } = settings;
   const closed = Math.floor((turnStarts.length - keepRecent) / batchSize) * batchSize;
   if (!settings.mask || closed < batchSize) return baseline;
@@ -167,7 +219,6 @@ const planMasking = (messages: readonly MessageLike[], rows: Observation[], turn
   const masked = new Map<Observation, Replacement>();
   let end = 0;
   let projected = total;
-  let largest = 0;
   for (const row of settled) {
     if (row.turn > closed || (row.turn > end && projected <= targetChars)) break;
     if (row.entryId === referenced || matches?.(row.args, row.text)) continue;
@@ -176,7 +227,6 @@ const planMasking = (messages: readonly MessageLike[], rows: Observation[], turn
     end = Math.ceil(row.turn / batchSize) * batchSize;
     masked.set(row, pointer);
     projected -= size(row, baseline) - pointer.text.length;
-    largest = Math.max(largest, row.text.length);
   }
   if (!masked.size) return baseline;
 
@@ -186,7 +236,7 @@ const planMasking = (messages: readonly MessageLike[], rows: Observation[], turn
   const gain = total - remaining;
   if (gain <= 0) return baseline;
 
-  // 重发还包括未参与压缩的可见正文。按最大被遮蔽结果估算分页，忽略缓存折扣和供应商协议开销。
+  // 重发还包括未参与压缩的可见正文。回查不预支缓存折扣，避免低估前缀变更成本。
   let replay = remaining;
   let index = 0;
   for (const row of settled) {
@@ -195,22 +245,23 @@ const planMasking = (messages: readonly MessageLike[], rows: Observation[], turn
   }
   const settledEnd = turnStarts[closed + keepRecent] ?? messages.length;
   while (index < settledEnd) replay += messageText(messages[index++]).length;
-  const pages = Math.ceil(largest / recallMaxChars);
-  // 每次续读还要重发此前的各页。末页可能不满，按实际正文长度计入最后一次请求。
-  const replayCost = replay * pages + largest + recallMaxChars * pages * (pages - 1) / 2;
-  return gain * REPLAY_HORIZON > replayCost ? candidate : baseline;
+  const benefit = gain * REPLAY_HORIZON * (1 - cacheBenefit(messages, settledEnd, model));
+  for (const row of masked.keys()) {
+    if (benefit <= replayCost(row, recallMaxChars, replay)) return baseline;
+  }
+  return candidate;
 };
 
 /** 只依赖本轮可见消息，不跨分支缓存快照。 */
 export const projectActiveContext = <T extends { role: string }>(
   messages: T[], entries: readonly Projection[], settings: ActiveContextSettings,
-  recallMaxChars = DEFAULT_CONFIG.recallMaxChars, branch?: readonly SessionEntryLike[],
+  recallMaxChars = DEFAULT_CONFIG.recallMaxChars, branch?: readonly SessionEntryLike[], model?: CacheModel,
 ) => {
   const stats = { same: 0, delta: 0, masked: 0, savedChars: 0 };
   if (!settings.enabled) return { messages, stats };
   const { rows, turnStarts } = observations(messages as MessageLike[], entries, settings.minChars);
   const baseline = replacements(rows, settings);
-  const changes = planMasking(messages, rows, turnStarts, settings, baseline, recallMaxChars, entries, branch);
+  const changes = planMasking(messages, rows, turnStarts, settings, baseline, recallMaxChars, entries, branch, model);
   if (!changes.size) return { messages, stats };
   const output = messages.slice();
   for (const [row, { kind, text }] of changes) {

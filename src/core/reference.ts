@@ -152,6 +152,7 @@ export const namedReads = (corpus: HistoryRecord[], terms: string[], prompt: str
   // 文件行号必须有真实的读取结果，不能退回到提过该路径的用户消息。
   if (!files.size) return line == null ? undefined : [];
   const rows = files.get(name) ?? (files.size === 1 ? [...files.values()][0] : []);
+  if (!rows.length) return [];
   const first = /最早|最初|原始版本|第一(?:次|版)|\b(?:first (?:read|version)|original|earliest)\b/i.test(prompt);
   const last = latestRead.test(prompt) || /上一次|上次|最后一次|\blast (?:read|version)\b/i.test(prompt);
   const ordinal = readOrdinal(prompt);
@@ -159,10 +160,26 @@ export const namedReads = (corpus: HistoryRecord[], terms: string[], prompt: str
   if (ordinal != null && !last) {
     const row = rows.at(ordinal > 0 ? ordinal - 1 : -1);
     versions = row ? [row] : [];
-  } else if (first !== last) {
-    versions = first ? rows.slice(0, 1) : rows.slice(-1);
+  } else if (first && !last) {
+    versions = rows.slice(0, 1);
   } else {
-    versions = rows.reverse();
+    // 只在明确询问旧版本时跨越已成功的改写。相同分页区间只保留最后一份，不用旧正文补位。
+    const path = pathKey(rows[0].fileRead!.path);
+    let changedAt = -1;
+    for (let i = corpus.length - 1; i >= 0; i--) {
+      const row = corpus[i];
+      if (!row.fileChange) continue;
+      const key = pathKey(row.fileChange);
+      if (refersTo(path, key) || refersTo(key, path)) { changedAt = row.sourceOrdinal; break; }
+    }
+    const seen = new Set<number>();
+    versions = rows.reverse().filter((row) => {
+      const offset = row.fileRead!.offset;
+      if (seen.has(offset) || row.sourceOrdinal < changedAt) return false;
+      seen.add(offset);
+      return !row.message?.isError;
+    });
+    if (last && line == null) return versions.slice(0, 1);
   }
   if (line == null) return versions;
   const page = versions.find((row) => !row.message?.isError && lineStart(textContent(row.message), line, row.fileRead) >= 0);
@@ -177,6 +194,26 @@ export const passageAnchor = (body: string, prompt: string, terms: string[], rea
   if (/末尾|结尾|最后一行|\b(?:end|last line|tail)\b/i.test(prompt)) return body.length;
   if (/中间|中部|正中|\b(?:middle|center|centre)\b/i.test(prompt)) return Math.floor(body.length / 2);
   if (/开头|开篇|第一行|\b(?:start|first line|beginning)\b/i.test(prompt)) return 0;
+  // 在最终候选上按重叠局部窗口查多词共现，不为整份日志持久化分块或偏移表。
+  if (body.length > 1024 && terms.length > 1) {
+    const patterns = terms.map((term) => new RegExp(taskPattern(term)));
+    let best = 1;
+    let anchor = -1;
+    for (let end = body.length; end > 0; end -= 256) {
+      const start = Math.max(0, end - 512);
+      const part = body.slice(start, end);
+      const normalized = normalizeText(part).replaceAll("\\", "/");
+      const hits = patterns.filter((pattern) => pattern.test(normalized));
+      if (hits.length > best) {
+        const offsets = hits.map((pattern) => originalPosition(part, terms[patterns.indexOf(pattern)], pattern));
+        anchor = start + Math.floor((Math.min(...offsets) + Math.max(...offsets)) / 2);
+        best = hits.length;
+        if (best === terms.length) break;
+      }
+      if (!start) break;
+    }
+    if (anchor >= 0) return anchor;
+  }
   for (const term of terms) {
     const pos = originalPosition(body, term, new RegExp(taskPattern(term)));
     if (pos >= 0) return pos;

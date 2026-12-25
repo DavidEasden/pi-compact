@@ -1,5 +1,6 @@
+import { unpackLog } from "./segments.ts";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { MemoryEvent, MemoryRecord, WindowEvent, WindowManifest } from "../types.ts";
 import { appendJsonl, appendJsonlBatch, ensureDir, hashText, incrementalReader, parseJsonlRows, readJsonl, stableHash } from "./jsonl.ts";
@@ -8,11 +9,13 @@ import { isMemoryEvent, projectMemories } from "./projector.ts";
 
 export { withLogLock } from "./lock.ts";
 
-export const storeDir = (cwd: string): string => join(cwd, ".pi", "pi-compact");
-export const memoryLogPath = (cwd: string): string => join(storeDir(cwd), "memory.jsonl");
+import { projectRoot, storeDir, type Store } from "./paths.ts";
+import { replaceFile } from "./atomic.ts";
+export { storeDir };
+export const memoryLogPath = (cwd: Store): string => join(storeDir(cwd), "memory.jsonl");
 export const windowLogPath = (cwd: string): string => join(storeDir(cwd), "windows.jsonl");
 
-export const ensureStore = (cwd: string): string => {
+export const ensureStore = (cwd: Store): string => {
   const directory = storeDir(cwd);
   ensureDir(directory);
   return directory;
@@ -55,8 +58,15 @@ const windowForHash = (event: WindowEvent): unknown => ({
 
 export const hashWindowEvent = (event: Omit<WindowEvent, "hash"> | WindowEvent): string => stableHash(windowForHash(event as WindowEvent));
 
-export const withMemoryLogLock = <T>(cwd: string, fn: () => T): T => withLogLock(memoryLogPath(cwd), fn);
-export const withWindowLogLock = <T>(cwd: string, fn: () => T): T => withLogLock(windowLogPath(cwd), fn);
+export const withMemoryLogLock = <T>(cwd: Store, fn: () => T, wait = true): T => {
+  const path = memoryLogPath(cwd);
+  return withLogLock(path, () => {
+    // 启动时迁移可能因旧写者持锁被跳过。首次事务必须先迁移，不能用新库遮住旧记忆。
+    if (typeof cwd === "string" && !existsSync(path)) migrateLegacyMemory(cwd);
+    return fn();
+  }, wait);
+};
+export const withWindowLogLock = <T>(cwd: string, fn: () => T, wait = true): T => withLogLock(windowLogPath(cwd), fn, wait);
 
 const isWindowEvent = (value: unknown): value is WindowEvent => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -97,7 +107,25 @@ const trustedPrefix = <T extends { seq: number; prevHash: string; hash: string }
   return events;
 };
 
-export const readMemoryEvents = (cwd: string): MemoryEvent[] => trustedPrefix(readJsonl(memoryLogPath(cwd)), isMemoryEvent, hashMemoryEvent);
+/** 只导入根目录的完整旧链；不合并未知子目录，不修改原文件或覆盖已有新库。 */
+export const migrateLegacyMemory = (cwd: string): void => {
+  const target = memoryLogPath(cwd);
+  if (existsSync(target)) return;
+  const path = join(projectRoot(cwd), ".pi", "pi-compact", "memory.jsonl");
+  if (!existsSync(path) || realpathSync(path) !== path || !statSync(path).isFile()) return;
+  withLogLock(target, () => {
+    if (existsSync(target)) return;
+    const data = readFileSync(path);
+    const rows = data.toString("utf8").split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line));
+    const events = trustedPrefix(rows, isMemoryEvent, hashMemoryEvent);
+    if (events.length !== rows.length || existsSync(path + ".lock") || !readFileSync(path).equals(data)) {
+      throw new Error("旧记忆不完整或正在被其他进程写入");
+    }
+    if (events.length) replaceFile(target, data);
+  }, false);
+};
+
+export const readMemoryEvents = (cwd: Store): MemoryEvent[] => trustedPrefix(readJsonl(memoryLogPath(cwd)), isMemoryEvent, hashMemoryEvent);
 
 export const readWindowEvents = (cwd: string): WindowEvent[] => trustedPrefix(readJsonl(windowLogPath(cwd)), isWindowEvent, hashWindowEvent);
 
@@ -135,7 +163,7 @@ interface PreparedAppend {
   lastHash: string;
 }
 
-/** 读取失败时返回 undefined：调用方按空日志宽容处理，本次不建立检查点。 */
+/** 不允许把不可读的日志视为空库从头写入。 */
 const readLogBuffer = (path: string): Buffer | undefined => {
   try {
     return existsSync(path) ? readFileSync(path) : Buffer.alloc(0);
@@ -160,11 +188,11 @@ const prepareAppend = <T extends ChainEvent>(
 ): PreparedAppend => {
   const before = readLogBuffer(logPath);
   if (before === undefined) {
-    return { before: Buffer.alloc(0), cacheable: false, lastSeq: 0, lastHash: "" };
+    throw new Error(`无法读取 ${logName}，拒绝追加`);
   }
   const cached = logCheckpoints.get(logPath);
   if (cached && before.length >= cached.bytes && hashText(before.subarray(0, cached.bytes)) === cached.digest) {
-    const rows = parseJsonlRows(before.toString("utf8", cached.bytes));
+    const rows = parseJsonlRows(unpackLog(before.subarray(cached.bytes)).toString("utf8"));
     const events = trustedPrefix(rows, isEvent, hashOf, { seq: cached.lastSeq, hash: cached.lastHash });
     if (events.length === rows.length) {
       const last = events.at(-1);
@@ -177,7 +205,7 @@ const prepareAppend = <T extends ChainEvent>(
     }
     // 新增字节含坏事件：退回全量校验，得到准确的可信前缀计数并抛出明确错误。
   }
-  const rows = parseJsonlRows(before.toString("utf8"));
+  const rows = parseJsonlRows(unpackLog(before).toString("utf8"));
   const events = trustedPrefix(rows, isEvent, hashOf);
   if (events.length !== rows.length) {
     logCheckpoints.delete(logPath);
@@ -191,14 +219,13 @@ const prepareAppend = <T extends ChainEvent>(
 };
 
 /** 追加成功后用旧前缀与本次实际写入的字节更新检查点，不重新读取文件。 */
-const commitCheckpoint = (logPath: string, prepared: PreparedAppend, events: ChainEvent[], written: string): void => {
+const commitCheckpoint = (logPath: string, prepared: PreparedAppend, events: ChainEvent[], written: string | Buffer): void => {
   const last = events.at(-1);
   if (!prepared.cacheable || !last || written.length === 0) return;
-  const appended = Buffer.from(written, "utf8");
-  const digest = hashText(prepared.before.length > 0 ? Buffer.concat([prepared.before, appended]) : appended);
+  const data = typeof written === "string" ? Buffer.concat([prepared.before, Buffer.from(written)]) : written;
   rememberCheckpoint(logPath, {
-    bytes: prepared.before.length + appended.length,
-    digest,
+    bytes: data.length,
+    digest: hashText(data),
     lastSeq: last.seq,
     lastHash: last.hash,
   });
@@ -223,7 +250,7 @@ export const memoryReader = incrementalReader<MemorySnapshot>((rows, previous) =
 });
 
 /** 读取并投影全部记忆；复用增量读取缓存，并复制记录避免调用方污染缓存对象。 */
-export const loadMemories = (cwd: string): MemoryRecord[] => {
+export const loadMemories = (cwd: Store): MemoryRecord[] => {
   const path = memoryLogPath(cwd);
   if (!existsSync(path)) return [];
   try {
@@ -236,7 +263,7 @@ export const loadMemories = (cwd: string): MemoryRecord[] => {
 
 export type MemoryEventInput = Omit<MemoryEvent, "seq" | "ts" | "prevHash" | "hash"> & { ts?: string };
 
-export const appendMemoryEvents = (cwd: string, inputs: MemoryEventInput[]): MemoryEvent[] => {
+export const appendMemoryEvents = (cwd: Store, inputs: MemoryEventInput[]): MemoryEvent[] => {
   if (inputs.length === 0) return [];
   ensureStore(cwd);
   // 一次写入事务内完成读取、校验、算链和批量追加；
@@ -266,7 +293,7 @@ export const appendMemoryEvents = (cwd: string, inputs: MemoryEventInput[]): Mem
   });
 };
 
-export const appendMemoryEvent = (cwd: string, input: MemoryEventInput): MemoryEvent => appendMemoryEvents(cwd, [input])[0];
+export const appendMemoryEvent = (cwd: Store, input: MemoryEventInput): MemoryEvent => appendMemoryEvents(cwd, [input])[0];
 
 export const appendWindowEvent = (cwd: string, manifest: WindowManifest): WindowEvent => {
   ensureStore(cwd);

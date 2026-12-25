@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import type { HistoryRecord } from "../types.ts";
 import { appendJsonl, incrementalReader, stableHash, readJsonl } from "./jsonl.ts";
+import { storeDir } from "./paths.ts";
 import { withLogLock } from "./lock.ts";
 import { queryTerms } from "./content.ts";
 import { normalizeText } from "./language/text.ts";
@@ -26,7 +28,7 @@ export interface SessionSummaryEvent {
   hash: string;
 }
 
-const summaryDir = (cwd: string): string => join(cwd, ".pi", "pi-compact", "sessions");
+const summaryDir = (cwd: string): string => join(storeDir(cwd), "sessions");
 const sessionKey = (sessionId: string): string => createHash("sha256").update(sessionId).digest("hex");
 const logPath = (cwd: string, sessionId: string): string => join(summaryDir(cwd), `${sessionKey(sessionId)}.jsonl`);
 /** 供注入读取缓存按文件 stat 失效；路径本身就是 session 的哈希键。 */
@@ -185,14 +187,15 @@ export const appendSessionSummary = (input: {
   records: HistoryRecord[];
   maxEvidence?: number;
   excerptChars?: number;
+  automatic?: boolean;
   handoff?: HandoffManifest;
   createdAt?: string;
 }): SessionSummaryEvent => {
   const path = logPath(input.cwd, input.sessionId);
   return withLogLock(path, () => {
-    const rows = readJsonl(path);
-    const events = readSessionSummaryEvents(input.cwd, input.sessionId);
-    if (events.length !== rows.length) {
+    const snapshot = existsSync(path) ? summaryReader.read(path) : undefined;
+    const events = snapshot?.state ?? [];
+    if (snapshot && !snapshot.valid) {
       throw new Error("pi-compact: session summary log contains an invalid event; refusing append");
     }
     const duplicate = events.find((event) => event.compactionEntryId === input.compactionEntryId);
@@ -221,7 +224,7 @@ export const appendSessionSummary = (input: {
     stored.hash = stableHash(hashable(stored));
     appendJsonl(path, stored);
     return toEvent(stored, evidence);
-  });
+  }, !input.automatic);
 };
 
 export const sessionSummaryForBranch = (cwd: string, sessionId: string | undefined, compactionEntryIds: string[]): SessionSummaryEvent | undefined => {

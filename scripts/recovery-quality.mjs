@@ -31,6 +31,10 @@ const work = [user("goal", "核对第一轮的清单"), ...read("draft", "draft.
 const cases = [
   [log, "回查 TS2345", "full", "TS2345"],
   [log, "查看 refreshToken 的 TS2345", "full", "TS2345 at refreshToken()"],
+  [[user("goal", "定位问题"), ...read("build", "build.log", "readOrder()\n" + noise + "TS4321 at readOrder()"),
+    entry("next", { role: "assistant", content: "类型不匹配" })], "readOrder 的 TS4321 前后发生了什么？", "build", "TS4321 at readOrder()"],
+  [[user("goal", "处理支付模块"), user("new", "处理运输模块")], "继续支付模块的任务，下一步？", "goal", "处理支付模块"],
+  [[user("shipping", "处理运输模块")], "继续支付模块的任务，下一步？"],
   [log, "TS234"], [log, "refreshTo"], [log, "继续"],
   [files, "最早的 lib/report.ts", "old", "previous version"],
   [files, "lib/report.ts 最新版本中的 renderReport", "new", "export function renderReport"],

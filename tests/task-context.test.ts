@@ -117,6 +117,57 @@ test("任务状态恢复也遮蔽敏感标题，但保留其 key 和状态", () 
   assert.equal(task.status, "pending");
 });
 
+test("任务切换后不借用另一项工作的验证；点名恢复后只接受本任务结算的命令", () => {
+  const rows = workHistory(true, false);
+  rows[0] = user("request", "规划 AlphaSync 模块的实施计划");
+  const checks = workHistory(false, true).slice(2);
+  rows.push(user("switch", "改做 BetaJob 模块"), ...checks);
+  const prompt = "AlphaSync 模块的阶段计划完成了吗？";
+  const manifest = JSON.parse(makeArchive(rows).query(prompt)!.content);
+  assert.deepEqual(manifest.completeness.missing, ["validation"]);
+  assert.ok(!manifest.items.some((item: any) => item.entryId === "test-result"));
+  assert.deepEqual(JSON.parse(makeArchive(rows).query("GammaTask 的计划进度")!.content).items, []);
+  const resumed = [...rows.slice(0, -2), user("back", "回到 AlphaSync 模块"), ...checks];
+  const restored = makeArchive(resumed).restore(prompt).result();
+  assert.match(restored[0].content, /# pass 238/);
+  const modified = [...resumed, { id: "edit", type: "message", message: { role: "toolResult", toolName: "edit", isError: false } }];
+  assert.deepEqual(JSON.parse(makeArchive(modified).query(prompt)!.content).completeness.missing, ["validation"]);
+  const late = [...rows.slice(0, -1), user("back", "回到 AlphaSync 模块"), checks[1]];
+  assert.deepEqual(JSON.parse(makeArchive(late).query(prompt)!.content).completeness.missing, ["validation"]);
+});
+
+test("编辑或改换计划前已启动的检查，即使迟到也不算新版本的验证", () => {
+  const prompt = "之前列出的全部阶段计划完成了吗？";
+  const rows = workHistory();
+  const edit = { id: "change", type: "message", message: { role: "toolResult", toolName: "edit", isError: false } };
+  const revised = { ...rows[1], id: "revised-plan" };
+  for (const boundary of [edit, revised]) {
+    const archive = makeArchive([...rows.slice(0, -1), boundary, rows.at(-1)!]);
+    assert.ok(JSON.parse(archive.query(prompt)!.content).completeness.missing.includes("validation"));
+  }
+});
+
+test("输出旧测试日志或打印命令不算验证", () => {
+  const prompt = "之前列出的全部阶段计划完成了吗？";
+  for (const command of ["cat results.log", "echo npm test", "rg 'pytest' report.txt"]) {
+    const rows = workHistory();
+    (rows.at(-2)!.message!.content as any)[0].arguments.command = command;
+    const manifest = JSON.parse(makeArchive(rows).query(prompt)!.content);
+    assert.deepEqual(manifest.completeness.missing, ["validation"]);
+  }
+});
+
+test("无 todo 时按模块定位原始请求，不把读取到的日志当成执行过的测试", () => {
+  const rows: SessionEntryLike[] = [user("payments", "处理支付模块"), { id: "log", type: "message",
+    message: { role: "toolResult", toolName: "read", content: "# pass 100", isError: false } },
+    user("shipping", "处理运输模块"), ...workHistory(false, true).slice(2)];
+  const archive = makeArchive(rows);
+  const result = JSON.parse(archive.restore("继续支付模块的任务，下一步？").result()[0].content);
+  assert.deepEqual(result.items.map((item: any) => item.entryId), ["payments"]);
+  assert.deepEqual(result.completeness.missing, ["taskState", "validation"]);
+  assert.equal(archive.query("下一步？", { ...DEFAULT_CONFIG, autoRecallMaxChars: 30 }), undefined);
+});
+
 test("敏感内容按行遮蔽，安全邻接行仍能按原始偏移自动恢复", () => {
   const body = "密码：\nvery-secret-value\n\nrefreshToken 的安全处理需要保留原接口。";
   const rows: SessionEntryLike[] = [

@@ -2,6 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { registerNewContext } from "./new-context.ts";
 import { loadConfig } from "./config.ts";
+import { GLOBAL, type Store } from "./core/paths.ts";
 import { clip } from "./core/content.ts";
 import { collectMemoryGarbage } from "./core/memory-gc.ts";
 import { formatMemoryRead, formatMemorySearch } from "./core/memory-output.ts";
@@ -13,6 +14,7 @@ import type { MemoryKind, MemoryPriority, MemoryRecord, MemoryScope, MemoryStatu
 const KINDS = new Set<MemoryKind>(["fact", "preference", "constraint", "decision", "working", "derived"]);
 const SCOPES = new Set<MemoryScope>(["workspace", "session"]);
 const normalizeScopeInput = (value: string): MemoryScope | undefined => {
+  if (value === "global") return "global";
   if (SCOPES.has(value as MemoryScope)) return value as MemoryScope;
   if (value === "project" || value === "user") return "workspace";
   return undefined;
@@ -50,9 +52,13 @@ const visibleToSession = (record: MemoryRecord, sessionId: string | undefined): 
   record.scope !== "session" || (sessionId !== undefined && record.sessionId === sessionId)
 );
 
-const visibleMemories = (cwd: string, sessionId: string | undefined): MemoryRecord[] => (
-  loadMemories(cwd).filter((record) => visibleToSession(record, sessionId))
-);
+const visibleMemories = (cwd: Store, sessionId: string | undefined, global = false): MemoryRecord[] => {
+  const local = loadMemories(cwd).filter((record) => (cwd === GLOBAL) === (record.scope === "global") && visibleToSession(record, sessionId));
+  return global ? local.concat(visibleMemories(GLOBAL, sessionId)) : local;
+};
+
+const destination = (ctx: any, global: boolean, id?: string): Store =>
+  global && id && visibleMemories(GLOBAL, sessionIdOf(ctx)).some((record) => record.id === id) ? GLOBAL : ctx.cwd;
 
 const parseTokens = (args: string): MemoryCommandInput => {
   const tokens = args.trim().split(/\s+/).filter(Boolean);
@@ -92,7 +98,7 @@ const formatRecord = (record: MemoryRecord): string => (
   `- [${record.id}] ${record.status} ${record.kind} prio=${record.priority} author=${record.author} v${record.version}${record.supersedes ? ` supersedes=${record.supersedes}` : ""}\n  ${record.content}`
 );
 
-const createUserMemory = (cwd: string, ctx: any, input: MemoryCommandInput, pin: boolean): MemoryRecord | undefined => {
+const createUserMemory = (cwd: Store, ctx: any, input: MemoryCommandInput, pin: boolean): MemoryRecord | undefined => {
   const content = input.content.trim();
   if (!content) return undefined;
   if (contentTooLong(content)) throw new Error(`记忆正文超过 ${MEMORY_MAX_CONTENT_CHARS} 字符上限`);
@@ -123,7 +129,7 @@ const createUserMemory = (cwd: string, ctx: any, input: MemoryCommandInput, pin:
   });
 };
 
-const supersedeUserMemory = (cwd: string, ctx: any, targetId: string, input: MemoryCommandInput, pin: boolean): MemoryRecord | undefined => {
+const supersedeUserMemory = (cwd: Store, ctx: any, targetId: string, input: MemoryCommandInput, pin: boolean): MemoryRecord | undefined => {
   const newRecordId = newMemoryId();
   const sessionId = sessionIdOf(ctx);
   // 读取 current + supersede/pin 是一个事务，都在同一把锁内；成功返回前根据重读的 projected record 验证已生效。
@@ -166,7 +172,7 @@ export const registerMemory = (pi: ExtensionAPI): void => {
   pi.registerCommand("remember", {
     description: "把用户给出的事实写入权威长期记忆；可 pin，也可用 supersede:<id> 替换旧记忆",
     handler: async (args: string, ctx: any) => {
-      const config = loadConfig(ctx.cwd);
+      const config = loadConfig(ctx.cwd, ctx, pi);
       if (!config.memory.enabled) {
         notify(ctx, "pi-compact: 记忆功能已关闭。", "warning");
         return;
@@ -181,11 +187,17 @@ export const registerMemory = (pi: ExtensionAPI): void => {
         return;
       }
       const target = input.supersede ?? input.recordId;
+      const global = config.memory.mode === "global";
+      const store = target ? destination(ctx, global, target) : input.scope === "global" ? GLOBAL : ctx.cwd;
+      if ((store === GLOBAL && !global) || (input.scope && (input.scope === "global") !== (store === GLOBAL))) {
+        notify(ctx, "pi-compact: 未开启全局记忆或试图跨库替换记忆。", "warning");
+        return;
+      }
       let record: MemoryRecord | undefined;
       try {
         record = target
-          ? supersedeUserMemory(ctx.cwd, ctx, target, input, input.pin === true)
-          : createUserMemory(ctx.cwd, ctx, input, input.pin === true);
+          ? supersedeUserMemory(store, ctx, target, input, input.pin === true)
+          : createUserMemory(store, ctx, input, input.pin === true);
       } catch (error) {
         notify(ctx, `pi-compact: 记忆写入失败：${error instanceof Error ? error.message : String(error)}`, "error");
         return;
@@ -201,13 +213,13 @@ export const registerMemory = (pi: ExtensionAPI): void => {
   pi.registerCommand("memories", {
     description: "列出或搜索长期记忆；可按 status:pinned 等过滤",
     handler: async (args: string, ctx: any) => {
-      const config = loadConfig(ctx.cwd);
+      const config = loadConfig(ctx.cwd, ctx, pi);
       if (!config.memory.enabled) {
         notify(ctx, "pi-compact: 记忆功能已关闭。", "warning");
         return;
       }
       const input = parseTokens(args);
-      let records = visibleMemories(ctx.cwd, sessionIdOf(ctx));
+      let records = visibleMemories(ctx.cwd, sessionIdOf(ctx), config.memory.mode === "global");
       if (input.status) records = records.filter((record) => record.status === input.status);
       else records = records.filter((record) => (
         (record.status === "pinned" || record.status === "active" || record.status === "provisional")
@@ -228,7 +240,7 @@ export const registerMemory = (pi: ExtensionAPI): void => {
   pi.registerCommand("forget", {
     description: "将一条记忆标记为 resolved，不再进入工作记忆",
     handler: async (args: string, ctx: any) => {
-      const config = loadConfig(ctx.cwd);
+      const config = loadConfig(ctx.cwd, ctx, pi);
       if (!config.memory.enabled) {
         notify(ctx, "pi-compact: 记忆功能已关闭。", "warning");
         return;
@@ -241,11 +253,12 @@ export const registerMemory = (pi: ExtensionAPI): void => {
       }
       try {
         // 存在检查 + resolve 追加放在同一把锁内；返回成功前根据重读的 projected record 验证已 resolve。
-        const resolved = withMemoryLogLock(ctx.cwd, (): boolean => {
-          const current = visibleMemories(ctx.cwd, sessionIdOf(ctx)).find((record) => record.id === recordId);
+        const store = destination(ctx, config.memory.mode === "global", recordId);
+        const resolved = withMemoryLogLock(store, (): boolean => {
+          const current = visibleMemories(store, sessionIdOf(ctx)).find((record) => record.id === recordId);
           if (!current) return false;
-          appendMemoryEvent(ctx.cwd, { type: "resolve", recordId, author: "user", sessionId: sessionIdOf(ctx), payload: { reason: "user:/forget" } });
-          const projected = loadMemories(ctx.cwd).find((record) => record.id === recordId);
+          appendMemoryEvent(store, { type: "resolve", recordId, author: "user", sessionId: sessionIdOf(ctx), payload: { reason: "user:/forget" } });
+          const projected = loadMemories(store).find((record) => record.id === recordId);
           if (!projected || projected.status !== "resolved") {
             throw new Error(`resolve 后重读发现记忆 ${recordId} 仍为 ${projected?.status ?? "缺失"}，事务结果与预期不符`);
           }
@@ -266,7 +279,7 @@ export const registerMemory = (pi: ExtensionAPI): void => {
   pi.registerCommand("pi-compact-gc", {
     description: "清理过期或规则派生的 provisional 记忆；只追加 resolve 事件，不删除日志，也不影响用户记忆",
     handler: async (args: string, ctx: any) => {
-      const config = loadConfig(ctx.cwd);
+      const config = loadConfig(ctx.cwd, ctx, pi);
       if (!config.memory.enabled) {
         notify(ctx, "pi-compact: 记忆功能已关闭。", "warning");
         return;
@@ -304,11 +317,11 @@ export const registerMemory = (pi: ExtensionAPI): void => {
       offset: Type.Optional(Type.Integer({ minimum: 0 })),
     }),
     async execute(_toolCallId: string, input: { query?: string; status?: string; kind?: string; limit?: number; offset?: number }, _signal: AbortSignal, _onUpdate: unknown, ctx: any) {
-      const config = loadConfig(ctx.cwd);
+      const config = loadConfig(ctx.cwd, ctx, pi);
       if (!config.memory.enabled) {
         return { content: [{ type: "text", text: "pi-compact: 记忆功能已关闭。" }], details: { count: 0 } };
       }
-      let records = visibleMemories(ctx.cwd, sessionIdOf(ctx));
+      let records = visibleMemories(ctx.cwd, sessionIdOf(ctx), config.memory.mode === "global");
       // 显式 status 优先：即使没有 query 也返回该状态（例如 resolved/superseded）。
       const explicitStatus = input.status && STATUSES.has(input.status as MemoryStatus) ? input.status as MemoryStatus : undefined;
       if (explicitStatus) records = records.filter((record) => record.status === explicitStatus);
@@ -351,11 +364,11 @@ export const registerMemory = (pi: ExtensionAPI): void => {
       limit: Type.Optional(Type.Integer({ minimum: 1 })),
     }),
     async execute(_toolCallId: string, input: { recordId: string; offset?: number; limit?: number }, _signal: AbortSignal, _onUpdate: unknown, ctx: any) {
-      const config = loadConfig(ctx.cwd);
+      const config = loadConfig(ctx.cwd, ctx, pi);
       if (!config.memory.enabled) {
         return { content: [{ type: "text", text: "pi-compact: 记忆功能已关闭。" }], details: { count: 0 } };
       }
-      const record = visibleMemories(ctx.cwd, sessionIdOf(ctx)).find((item) => item.id === input.recordId);
+      const record = visibleMemories(ctx.cwd, sessionIdOf(ctx), config.memory.mode === "global").find((item) => item.id === input.recordId);
       if (!record) {
         return { content: [{ type: "text", text: `pi-compact memory: 找不到 ${clip(input.recordId, 256)}` }], details: { count: 0 } };
       }
@@ -387,7 +400,7 @@ export const registerMemory = (pi: ExtensionAPI): void => {
       sourceEntryIds: Type.Optional(Type.Array(Type.String())),
     }),
     async execute(_toolCallId: string, input: { content: string; kind?: string; scope?: string; priority?: string; sourceEntryIds?: string[] }, _signal: AbortSignal, _onUpdate: unknown, ctx: any) {
-      const config = loadConfig(ctx.cwd);
+      const config = loadConfig(ctx.cwd, ctx, pi);
       if (!config.memory.enabled) {
         return { content: [{ type: "text", text: "pi-compact: 记忆功能已关闭。" }], details: { count: 0 } };
       }
@@ -399,6 +412,7 @@ export const registerMemory = (pi: ExtensionAPI): void => {
         return { content: [{ type: "text", text: `pi-compact: 记忆正文超过 ${MEMORY_MAX_CONTENT_CHARS} 字符上限，未写入。` }], details: { count: 0, rejected: true } };
       }
       const sessionId = sessionIdOf(ctx);
+      if (input.scope === "global") return { content: [{ type: "text", text: "模型不能提出跨项目记忆。" }], details: { count: 0, rejected: true } };
       const scope = input.scope && SCOPES.has(input.scope as MemoryScope) ? input.scope as MemoryScope : "workspace";
       if (scope === "session" && !sessionId) {
         return { content: [{ type: "text", text: "pi-compact: 当前会话没有 sessionId，不能创建 session 范围记忆。" }], details: { count: 0, rejected: true } };
@@ -468,7 +482,7 @@ export const registerMemory = (pi: ExtensionAPI): void => {
       content: Type.Optional(Type.String()),
     }),
     async execute(_toolCallId: string, input: { recordId: string; action: "edit" | "resolve"; content?: string }, _signal: AbortSignal, _onUpdate: unknown, ctx: any) {
-      const config = loadConfig(ctx.cwd);
+      const config = loadConfig(ctx.cwd, ctx, pi);
       if (!config.memory.enabled) {
         return { content: [{ type: "text", text: "pi-compact: 记忆功能已关闭。" }], details: { count: 0 } };
       }

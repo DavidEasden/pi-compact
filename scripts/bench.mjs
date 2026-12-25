@@ -1,11 +1,14 @@
 /* 手动性能基准：node --import tsx scripts/bench.mjs；不作为 CI 时间断言。 */
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { messageFiles } from "../src/core/content.ts";
 import { indexedBranch, recordsFromEntries, searchRecords } from "../src/core/session.ts";
-import { appendMemoryEvents, readMemoryEvents } from "../src/core/store.ts";
-import { appendSessionSummary, readSessionSummaryEvents, renderSessionSummary } from "../src/core/summary.ts";
+import { registerHooks, clearInjectionReadCaches } from "../src/hooks.ts";
+import { unpackLog } from "../src/core/segments.ts";
+import { appendMemoryEvents, readMemoryEvents, memoryLogPath } from "../src/core/store.ts";
+import { appendSessionSummary, readSessionSummaryEvents, renderSessionSummary, sessionSummaryLogPath } from "../src/core/summary.ts";
 
 const time = (label, fn, iterations = 1) => {
   fn();
@@ -71,14 +74,60 @@ try {
       records: Array.from({ length: 8 }, (_, j) => rec(`u${i}_${j}`, `用户需求 ${i}-${j} ${"内容".repeat(120)}`, j)),
     }).compactionEntryId;
   }
-  const directory = join(summaryCwd, ".pi", "pi-compact", "sessions");
-  const file = join(directory, readdirSync(directory)[0]);
+  const file = sessionSummaryLogPath(summaryCwd, "bench-session");
   const latest = readSessionSummaryEvents(summaryCwd, "bench-session").at(-1);
-  console.log(`summary file: ${statSync(file).size} bytes, rows=${readFileSync(file, "utf8").trim().split("\n").length}`);
+  console.log(`summary file: ${statSync(file).size} bytes, rows=${unpackLog(readFileSync(file)).toString("utf8").trim().split("\n").length}`);
   time("readSessionSummaryEvents (20 events)", () => readSessionSummaryEvents(summaryCwd, "bench-session"), 20);
   time("renderSessionSummary (6000 chars)", () => renderSessionSummary(latest, 6000), 50);
 } finally {
   rmSync(summaryCwd, { recursive: true, force: true });
+}
+
+// 长期运行样本：持续追加而非一次性造库，重放时核对原文，预热之后单独测量注入路径。
+const longCwd = tempCwd("pi-compact-long-");
+try {
+  const percentile = (values, p) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * p) - 1].toFixed(2);
+  const handlers = new Map();
+  registerHooks({ on: (name, fn) => handlers.set(name, fn) });
+  const ctx = { cwd: longCwd, sessionManager: { getSessionId: () => "session", getBranch: () => [] } };
+  const inject = () => {
+    const sections = {};
+    handlers.get("before_agent_start")({ messageType: "user", prompt: "运行测试", systemPromptOptions: { sections } }, ctx);
+    assert.match(sections.pi_compact_authority, /项目约定/);
+  };
+  const writes = [], hot = [];
+  let plain = 0;
+  for (let batch = 0; batch < 100; batch++) {
+    const events = Array.from({ length: 50 }, (_, i) => {
+      const id = batch * 50 + i;
+      return { type: "create", recordId: "r" + id, author: id ? "rule" : "user", sessionId: "s" + batch,
+        payload: { kind: "fact", content: id ? "阶段 " + batch + " 测试结果 " + id + " passed" : "项目约定",
+          scope: id ? "session" : "workspace", status: id ? "provisional" : "active", priority: "normal",
+          sourceHash: "hash-" + batch, sourceEntryIds: ["u-" + id] } };
+    });
+    const start = performance.now();
+    const committed = appendMemoryEvents(longCwd, events);
+    writes.push(performance.now() - start);
+    for (const row of committed) plain += Buffer.byteLength(JSON.stringify(row)) + 1;
+  }
+  const path = memoryLogPath(longCwd);
+  const stored = statSync(path).size;
+  assert.equal(unpackLog(readFileSync(path)).length, plain);
+  assert.equal(readMemoryEvents(longCwd).length, 5000);
+  clearInjectionReadCaches();
+  const start = performance.now();
+  inject();
+  const cold = performance.now() - start;
+  for (let i = 0; i < 500; i++) {
+    const t = performance.now();
+    inject();
+    hot.push(performance.now() - t);
+  }
+  console.log(`5000 条合成事件：原文=${plain} B 存储=${stored} B 节省=${(100 - 100 * stored / plain).toFixed(1)}%`);
+  console.log(`每批 50 条写入 p95=${percentile(writes, 0.95)} ms，首次注入=${cold.toFixed(2)} ms，500 次热注入 p50=${percentile(hot, 0.5)} ms p95=${percentile(hot, 0.95)} ms`);
+} finally {
+  clearInjectionReadCaches();
+  rmSync(longCwd, { recursive: true, force: true });
 }
 
 const nested = { rows: Array.from({ length: 20000 }, (_, i) => ({ path: `src/file-${i}.ts`, cwd: "/project" })) };

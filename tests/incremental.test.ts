@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { unpackLog } from "../src/core/segments.ts";
 import { indexedBranch, recordsForEntryIds, searchRecords } from "../src/core/session.ts";
 import { appendMemoryEvents, loadMemories, memoryLogPath, memoryReader } from "../src/core/store.ts";
 import { appendSessionSummary, readSessionSummaryEvents, sessionSummaryLogPath, summaryReader } from "../src/core/summary.ts";
@@ -80,11 +81,33 @@ test("大日志热路径不重放；合法增量与全量一致，改写前缀�
     assert.equal(runtimeStats.read.incremental, 1);
     const path = memoryLogPath(cwd);
     assert.deepEqual(memoryReader.read(path).state.records, loadMemories(cwd));
-    writeFileSync(path, readFileSync(path, "utf8").replace("有效记录", "已改写的记录") + "{}\n");
+    writeFileSync(path, unpackLog(readFileSync(path)).toString("utf8").replace("有效记录", "已改写的记录") + "{}\n");
     const checked = memoryReader.read(path);
     assert.equal(checked.incremental, false);
     assert.deepEqual(checked.state.records, []);
     assert.throws(() => appendMemoryEvents(cwd, [{ type: "pin", author: "user", recordId: "m0", payload: {} }]));
+  } finally { clearInjectionReadCaches(); rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("大量权威记忆只缓存预算内的投影，命中时不再次重放与渲染", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "pi-compact-authority-"));
+  try {
+    clearInjectionReadCaches();
+    resetRuntimeStats();
+    appendMemoryEvents(cwd, Array.from({ length: 600 }, (_, i) => ({
+      type: "create", recordId: "m" + i, author: "user",
+      payload: { content: "用户约束".repeat(120), status: "active", priority: "normal", kind: "fact", scope: "workspace", sourceHash: "x", sourceEntryIds: [] },
+    })));
+    const hooks = new Map<string, any>();
+    registerHooks({ on: (key: string, cb: any) => hooks.set(key, cb) } as any);
+    for (let i = 0; i < 3; i++) {
+      const sections: Record<string, string> = {};
+      hooks.get("before_agent_start")({ systemPromptOptions: { sections } }, { cwd });
+      assert.match(sections.pi_compact_authority, /用户约束/);
+      assert.ok(sections.pi_compact_authority.length <= 4000);
+    }
+    assert.equal(runtimeStats.read.hits, 2);
+    assert.equal(runtimeStats.read.rejected, 0);
   } finally { clearInjectionReadCaches(); rmSync(cwd, { recursive: true, force: true }); }
 });
 

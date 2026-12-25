@@ -1,20 +1,22 @@
+import { GLOBAL, storeDir } from "../src/core/paths.ts";
+import { readJsonl } from "../src/core/jsonl.ts";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { createHarness, assistant, toolCall, user, usage, estimateTokens, SessionManager, untilEvent } from "./helpers/pi-session.mjs";
 
 const sessionSummaryRows = (cwd) => {
-  const dir = join(cwd, ".pi", "pi-compact", "sessions");
+  const dir = join(storeDir(cwd), "sessions");
   if (!existsSync(dir)) return [];
   return readdirSync(dir).filter((name) => name.endsWith(".jsonl")).flatMap((name) => (
-    readFileSync(join(dir, name), "utf8").trim().split("\n").filter(Boolean).map(JSON.parse)
+    readJsonl(join(dir, name))
   ));
 };
 
 const rows = (cwd, name) => {
-  const path = join(cwd, ".pi", "pi-compact", `${name}.jsonl`);
-  return existsSync(path) ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
+  const path = join(storeDir(cwd), `${name}.jsonl`);
+  return readJsonl(path);
 };
 
 for (const metadata of ["usage", "model_change", "custom"]) {
@@ -728,6 +730,120 @@ test("Pi SDK：自动恢复仅展开请求副本，重复提问不改前缀也�
     assert.ok(hints()[1].details.sourceEntryIds.includes(source));
     assert.deepEqual(h.errors, []);
   } finally { h.close(); }
+});
+
+test("Pi SDK：纯对话记录项目原话，主题更正跨会话恢复，扩展输入和无关提问不注入", async () => {
+  const a = await createHarness();
+  let b;
+  try {
+    const prompts = ["这个项目以后都用 pnpm，不要使用 npm。", "这个项目以后都用 pnpm，不要使用 npm。", "更正：这个项目改用 yarn。"];
+    for (const prompt of prompts) {
+      a.queue(assistant("已收到"));
+      await a.session.prompt(prompt);
+    }
+    a.queue(assistant("已收到"));
+    await a.session.prompt("这个项目改用 bun。", { source: "extension" });
+    const events = rows(a.cwd, "memory");
+    assert.equal(events.length, 2);
+    assert.equal(events[1].type, "supersede");
+    assert.equal(events[1].payload.status, "provisional");
+    assert.equal(events[1].payload.content, prompts[2]);
+    const payloads = [];
+    b = await createHarness({ cwd: a.cwd });
+    for (const prompt of ["请帮我安装依赖", "请翻译这段话"]) {
+      b.queue((context) => { payloads.push(JSON.stringify(context.messages)); return assistant("好的"); });
+      await b.session.prompt(prompt);
+    }
+    assert.match(payloads[0], /pi-compact-observations/);
+    assert.match(payloads[0], /项目改用 yarn/);
+    assert.doesNotMatch(payloads[0], /都用 pnpm|改用 bun|pi_compact_authority/);
+    assert.doesNotMatch(payloads[1], /pi-compact-observations/);
+    assert.doesNotMatch(JSON.stringify(b.sm.getEntries()), /项目改用 yarn/);
+    assert.deepEqual([...a.errors, ...b.errors], []);
+  } finally { b?.close(); a.close(); }
+});
+
+test("Pi SDK：off 仍压缩并按原会话恢复目录，不创建扩展日志，切换后恢复工具", async () => {
+  const h = await createHarness({ config: { memory: { mode: "off" } } });
+  try {
+    assert.equal(h.tool("pi_memory_read"), undefined);
+    assert.ok(h.tool("pi_compact_new_context"));
+    h.queue(assistant("收到"));
+    await h.session.prompt("这个项目默认用 pnpm。");
+    h.sm.appendMessage(user("后续步骤"));
+    h.sync();
+    const result = await h.session.compact();
+    assert.equal(result.details.compactor, "pi-compact");
+    const recall = (action) => h.tool("pi_compact_recall").execute("t", { action }, new AbortController().signal);
+    assert.match((await recall("summary")).content[0].text, /pnpm/);
+    assert.ok((await recall("expand")).details.count > 0);
+    assert.ok(!existsSync(storeDir(h.cwd)));
+    assert.ok(!existsSync(join(h.cwd, ".pi", "pi-compact")));
+    writeFileSync(join(h.cwd, ".pi", "settings.json"), JSON.stringify({ piCompact: { memory: { mode: "project" } } }));
+    h.queue(assistant("收到"));
+    await h.session.prompt("这个项目默认用 yarn。");
+    assert.ok(h.tool("pi_memory_read"));
+    assert.deepEqual(rows(h.cwd, "memory").map((event) => event.payload.content), ["这个项目默认用 yarn。"]);
+    assert.deepEqual(h.errors, []);
+  } finally { h.close(); }
+});
+
+test("Pi SDK：用户级 global 共享通用偏好，不共享项目约定，项目可收窄为 project", async () => {
+  const a = await createHarness();
+  const old = process.env.PI_CODING_AGENT_DIR;
+  let b;
+  try {
+    process.env.PI_CODING_AGENT_DIR = join(a.cwd, "agent");
+    const settings = (mode) => JSON.stringify({ piCompact: { memory: { mode } } });
+    writeFileSync(join(process.env.PI_CODING_AGENT_DIR, "settings.json"), settings("global"));
+    for (const prompt of ["我希望你以后所有回复都使用中文。", "这个项目默认用 pnpm。"]) {
+      a.queue(assistant("收到"));
+      await a.session.prompt(prompt);
+    }
+    assert.equal(rows(GLOBAL, "memory").length, 1);
+    assert.equal(rows(a.cwd, "memory").length, 1);
+    b = await createHarness();
+    const payloads = [];
+    const collect = (context) => { payloads.push(JSON.stringify(context.messages)); return assistant("收到"); };
+    b.queue(collect, collect);
+    await b.session.prompt("请安装依赖");
+    assert.match(payloads[0], /回复都使用中文/);
+    assert.doesNotMatch(payloads[0], /pnpm/);
+    writeFileSync(join(b.cwd, ".pi", "settings.json"), settings("project"));
+    await b.session.prompt("请安装依赖");
+    assert.doesNotMatch(payloads[1], /回复都使用中文|pnpm/);
+    assert.deepEqual([...a.errors, ...b.errors], []);
+  } finally {
+    if (old === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = old;
+    b?.close(); a.close();
+  }
+});
+
+test("Pi SDK：旧库锁忙时不创建空白替代库，释放后自动导入且保留旧原件", async () => {
+  const h = await createHarness();
+  let upgraded;
+  try {
+    const proposed = await h.tool("pi_memory_propose").execute("t", { content: "旧项目规范" }, new AbortController().signal);
+    const old = readFileSync(join(storeDir(h.cwd), "memory.jsonl"));
+    const cwd = join(h.cwd, "upgrade");
+    const legacy = join(cwd, ".pi", "pi-compact");
+    mkdirSync(legacy, { recursive: true });
+    const path = join(legacy, "memory.jsonl");
+    writeFileSync(path, old);
+    writeFileSync(path + ".lock", "busy");
+    upgraded = await createHarness({ cwd });
+    upgraded.queue(assistant("好的"), assistant("好的"));
+    await upgraded.session.prompt("这个项目默认用 pnpm。");
+    assert.ok(!existsSync(join(storeDir(cwd), "memory.jsonl")));
+    rmSync(path + ".lock");
+    await upgraded.session.prompt("这个项目默认用 pnpm。");
+    const events = rows(cwd, "memory");
+    assert.equal(events.length, 2);
+    assert.equal(events[0].recordId, proposed.details.recordId);
+    assert.equal(events[1].prevHash, events[0].hash);
+    assert.deepEqual(readFileSync(path), old);
+    assert.deepEqual(upgraded.errors, []);
+  } finally { upgraded?.close(); h.close(); }
 });
 
 test("Pi SDK：workspace 记忆跨同 cwd session 共享，但不同 cwd 隔离", async () => {

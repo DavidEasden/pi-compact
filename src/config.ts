@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { agentDirectory, projectRoot } from "./core/paths.ts";
+import type { MemoryMode } from "./types.ts";
 import { join } from "node:path";
 import type { ActiveContextSettings, MemorySettings, PiCompactConfig, SessionSummarySettings, WindowSettings } from "./types.ts";
 
@@ -14,6 +15,7 @@ export const DEFAULT_CONFIG: PiCompactConfig = {
   debug: false,
   activeContext: { enabled: true, delta: true, mask: true, minChars: 1600, targetChars: 32_000, keepRecent: 10, batchSize: 8 },
   memory: {
+    mode: "project",
     enabled: true,
     pinnedInjection: true,
     hintMaxChars: 4000,
@@ -31,11 +33,23 @@ export const DEFAULT_CONFIG: PiCompactConfig = {
 };
 
 const configPath = (cwd: string): string => join(cwd, ".pi", "pi-compact.json");
-const globalConfigPath = (): string => join(homedir(), ".pi", "agent", "pi-compact.json");
+const globalConfigPath = (): string => join(agentDirectory(), "pi-compact.json");
 
 const asRecord = (value: unknown): Record<string, unknown> | undefined => {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
+};
+
+// 原生文件和 SDK 合并值共用同一校验；结构错误不能被解释为“未配置、允许记忆”。
+const nativeOptions = (settings: Record<string, unknown> | undefined): Record<string, unknown> => {
+  if (settings?.piCompact === undefined) return {};
+  const options = asRecord(settings.piCompact);
+  if (!options) throw new Error("piCompact 必须是对象");
+  const memory = asRecord(options.memory);
+  if (options.memory !== undefined && !memory) throw new Error("piCompact.memory 必须是对象");
+  const enabled = memory?.enabled === undefined ? options.memoryEnabled : memory.enabled;
+  if (enabled !== undefined && typeof enabled !== "boolean") throw new Error("记忆开关必须是布尔值");
+  return options;
 };
 
 const optionalBoolean = (value: unknown): boolean | undefined => (typeof value === "boolean" ? value : undefined);
@@ -103,6 +117,7 @@ const parsePartialConfig = (parsed: Record<string, unknown>): PartialConfig => {
   const setMemory = <K extends keyof MemorySettings>(key: K, value: MemorySettings[K] | undefined): void => {
     if (value !== undefined) memory[key] = value;
   };
+  if (memoryNested.mode !== undefined) setMemory("mode", memoryMode(memoryNested.mode));
   setMemory("enabled", optionalBoolean(memoryNested.enabled ?? parsed.memoryEnabled));
   setMemory("pinnedInjection", optionalBoolean(memoryNested.pinnedInjection ?? parsed.memoryPinnedInjection));
   setMemory("hintMaxChars", optionalPositiveInteger(memoryNested.hintMaxChars ?? parsed.memoryHintMaxChars, 50_000));
@@ -144,12 +159,12 @@ const statKeyOf = (path: string): string | undefined => {
   try {
     const stat = statSync(path, { bigint: true });
     return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-  } catch {
-    return undefined;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : "unreadable";
   }
 };
 
-const readConfigLayer = (path: string): ParsedConfigFile | undefined => {
+const readConfigLayer = (path: string, native = false): ParsedConfigFile | undefined => {
   const key = statKeyOf(path);
   if (key === undefined) {
     configFileCache.delete(path);
@@ -163,7 +178,8 @@ const readConfigLayer = (path: string): ParsedConfigFile | undefined => {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       result = { ok: false, error: "配置必须是 JSON 对象" };
     } else {
-      const partial = parsePartialConfig(parsed as Record<string, unknown>);
+      const settings = parsed as Record<string, unknown>;
+      const partial = parsePartialConfig(native ? nativeOptions(settings) : settings);
       lastValidPartial.set(path, partial);
       result = { ok: true, partial };
     }
@@ -178,8 +194,12 @@ const readConfigLayer = (path: string): ParsedConfigFile | undefined => {
   return result;
 };
 
-/** 读取并合并配置：默认值 < 全局配置 < 项目配置；只覆盖实际提供且合法的字段。 */
-export const loadConfig = (cwd: string): PiCompactConfig => {
+const memoryMode = (value: unknown): MemoryMode => value === "project" || value === "global" ? value : "off";
+const restrict = (a: MemoryMode, b?: MemoryMode): MemoryMode =>
+  a === "off" || b === "off" ? "off" : a === "project" || b === "project" ? "project" : "global";
+
+// getSettings 返回的是合并结果，不能据此授权全局共享。只有用户级 settings.json 能扩大范围。
+export const loadConfig = (cwd: string, ctx?: { isProjectTrusted?: () => boolean }, pi?: { getSettings?: () => unknown }): PiCompactConfig => {
   const projectPath = configPath(cwd);
   const globalPath = globalConfigPath();
   const merged: PiCompactConfig = {
@@ -214,8 +234,36 @@ export const loadConfig = (cwd: string): PiCompactConfig => {
     if (partial.sessionSummary) merged.sessionSummary = { ...merged.sessionSummary, ...partial.sessionSummary };
   };
 
+  const nativePath = join(agentDirectory(), "settings.json");
+  const personal = readConfigLayer(nativePath, true);
   applyLayer(globalPath, globalPath, readConfigLayer(globalPath));
-  applyLayer(projectPath, ".pi/pi-compact.json", readConfigLayer(projectPath));
+  const legacyOff = !merged.memory.enabled || merged.memory.mode === "off";
+  applyLayer(nativePath, nativePath, personal);
+  const choice = personal?.partial?.memory;
+  let mode: MemoryMode = choice?.enabled === false || (personal && !personal.ok) ? "off"
+    : choice?.mode ?? (legacyOff ? "off" : "project");
+  let trusted = false;
+  try { trusted = ctx?.isProjectTrusted?.() !== false; } catch { /* 无法核实信任状态时不启用记忆。 */ }
+  if (trusted) {
+    const root = projectRoot(cwd);
+    for (const dir of new Set([root, cwd])) {
+      const local = readConfigLayer(dir === cwd ? projectPath : configPath(dir));
+      const native = readConfigLayer(join(dir, ".pi", "settings.json"), true);
+      applyLayer(configPath(dir), ".pi/pi-compact.json", local);
+      applyLayer(join(dir, ".pi", "settings.json"), ".pi/settings.json", native);
+      const policy = native?.partial?.memory;
+      if ((native && !native.ok) || policy?.enabled === false || (!policy?.mode && local?.partial?.memory?.enabled === false)) mode = "off";
+      mode = restrict(mode, policy?.mode ?? local?.partial?.memory?.mode);
+    }
+  } else mode = "off";
+  try {
+    const options = nativeOptions(asRecord(pi?.getSettings?.()));
+    const effective = asRecord(options.memory);
+    if (effective?.mode !== undefined) mode = restrict(mode, memoryMode(effective.mode));
+    if ((effective?.enabled ?? options.memoryEnabled) === false) mode = "off";
+  } catch { mode = "off"; }
+  merged.memory.mode = mode;
+  merged.memory.enabled = mode !== "off";
   if (legacyRecallOff) merged.autoRecall = false;
   if (warnings.length > 0) configWarnings.set(cwd, warnings.join("；"));
   else configWarnings.delete(cwd);

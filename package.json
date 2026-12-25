@@ -1,6 +1,6 @@
 {
   "name": "pi-compact",
-  "version": "0.11.0",
+  "version": "0.16.0",
   "description": "LLM-free automatic compaction, exact history recall, and context-enhancement extension for Pi",
   "type": "module",
   "engines": {
@@ -24,11 +24,11 @@
     "typebox": "*"
   },
   "scripts": {
-    "test": "node --import tsx --test --test-concurrency=1 tests/*.test.ts tests/*.integration.mjs",
-    "test:integration": "node --test tests/*.integration.mjs",
+    "test": "node --import ./tests/helpers/isolated-home.mjs --import tsx --test --test-concurrency=1 tests/*.test.ts tests/*.integration.mjs",
+    "test:integration": "node --import ./tests/helpers/isolated-home.mjs --import tsx --test tests/*.integration.mjs",
     "typecheck": "tsc --noEmit",
-    "bench": "node --import tsx scripts/bench.mjs",
-    "bench:quality": "node --import tsx scripts/quality.mjs"
+    "bench": "node --import ./tests/helpers/isolated-home.mjs --import tsx scripts/bench.mjs",
+    "bench:quality": "node --import ./tests/helpers/isolated-home.mjs --import tsx scripts/quality.mjs"
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.7.0",

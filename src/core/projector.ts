@@ -15,10 +15,10 @@ import type {
 const EVENT_TYPES = new Set<MemoryEventType>(["create", "supersede", "pin", "unpin", "resolve"]);
 const AUTHORS = new Set<MemoryAuthor>(["user", "model", "rule"]);
 const KINDS = new Set<MemoryKind>(["fact", "preference", "constraint", "decision", "working", "derived"]);
-const SCOPES = new Set<StoredMemoryScope>(["workspace", "session", "project", "user"]);
+const SCOPES = new Set<StoredMemoryScope>(["workspace", "session", "project", "user", "global"]);
 
 const normalizedScope = (scope: StoredMemoryScope): MemoryScope => (
-  scope === "session" ? "session" : "workspace"
+  scope === "session" || scope === "global" ? scope : "workspace"
 );
 const PRIORITIES = new Set<MemoryPriority>(["low", "normal", "high"]);
 const CREATE_STATUSES = new Set<MemoryStatus>(["provisional", "active"]);

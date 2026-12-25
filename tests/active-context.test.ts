@@ -200,6 +200,26 @@ test("遮蔽只省一个引用与指针的差价时保留原本的全文基准",
   assert.equal(out.stats.delta, 1);
 });
 
+test("按同一模型已结算的真实缓存用量和价格折算；未知或跨模型样本不改变默认策略", () => {
+  const config = { ...settings, targetChars: 1, keepRecent: 1, batchSize: 1 };
+  const model = { provider: "local", id: "one", cost: { input: 10, cacheRead: 0.2 } };
+  const messages = [...step("a"), ...step("b", file, { path: "b.ts" })].map((msg) => msg.role === "assistant"
+    ? { ...msg, model: model.id, provider: model.provider, usage: { input: 5, cacheRead: 995, cacheWrite: 0 } } : msg);
+  const mask = (target = model) => projectActiveContext(messages, sources(messages), config, 16000, undefined, target).stats.masked;
+  assert.equal(mask(), 0);
+  assert.equal(mask({ ...model, id: "two" }), 1);
+  assert.equal(mask({ ...model, cost: { input: 1, cacheRead: 1 } }), 1);
+  assert.equal(run(messages, config).stats.masked, 1);
+});
+
+test("回查按完整条目和分页转义计费，详情很大的短结果不会被误遮蔽", () => {
+  const config = { ...settings, targetChars: 1, keepRecent: 1, batchSize: 1 };
+  const messages = [...step("a", file, undefined, "read", { details: { data: "x".repeat(50000) } }), ...step("b", "短")];
+  assert.equal(run(messages, config).stats.masked, 0);
+  const quoted = [...step("a", "\"\n".repeat(2500)), ...step("b", "短")];
+  assert.equal(projectActiveContext(quoted, sources(quoted), config, 4200).stats.masked, 0);
+});
+
 test("重发可见前缀或分段回查代价过高时不遮蔽", () => {
   const config = { ...settings, targetChars: 1, keepRecent: 1, batchSize: 1 };
   const messages = [...step("a"), ...step("b", file, { path: "b" })];

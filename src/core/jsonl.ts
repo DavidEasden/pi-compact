@@ -1,4 +1,5 @@
 import { appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync } from "node:fs";
+import { packLog, unpackLog } from "./segments.ts";
 import { dirname } from "node:path";
 import { createHash } from "node:crypto";
 
@@ -18,7 +19,7 @@ const stableValue = (value: unknown): unknown => {
 };
 
 export const ensureDir = (directory: string): void => {
-  mkdirSync(directory, { recursive: true });
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
 };
 
 const endsWithNewline = (path: string): boolean => {
@@ -46,7 +47,7 @@ export const readJsonl = (path: string): unknown[] => {
   if (!existsSync(path)) return [];
   let text = "";
   try {
-    text = readFileSync(path, "utf8");
+    text = unpackLog(readFileSync(path)).toString("utf8");
   } catch {
     return [];
   }
@@ -74,7 +75,7 @@ const parseRows = parseJsonlRows;
 export const incrementalReader = <T>(replay: (rows: unknown[], previous: T | undefined, path: string) => {
   state: T; valid: boolean; weight?: number;
 }) => {
-  const cache = new Map<string, { bytes: number; digest: string; state: T }>();
+  const cache = new Map<string, { bytes: number; plainBytes: number; digest: string; state: T }>();
   return {
     clear: () => cache.clear(),
     read(path: string) {
@@ -84,18 +85,21 @@ export const incrementalReader = <T>(replay: (rows: unknown[], previous: T | und
       const hash = (buffer: Buffer) => createHash("sha256").update(buffer).digest("hex");
       const reuse = previous && data.length >= previous.bytes && hash(data.subarray(0, previous.bytes)) === previous.digest;
       const start = reuse ? previous.bytes : 0;
-      const rows = parseRows(data.toString("utf8", start));
+      const plain = unpackLog(data.subarray(start));
+      const plainBytes = (reuse ? previous.plainBytes : 0) + plain.length;
+      const rows = parseRows(plain.toString("utf8"));
       const result = replay(rows, reuse ? previous.state : undefined, path);
-      if (result.valid && data.at(-1) === 10 && data.length <= 4 * 1024 * 1024 && (result.weight ?? 0) <= 20000) {
+      if (result.valid && data.at(-1) === 10 && plainBytes <= 4 * 1024 * 1024 && (result.weight ?? 0) <= 20000) {
         if (cache.size >= 2) cache.delete(cache.keys().next().value!);
-        cache.set(path, { bytes: data.length, digest: hash(data), state: result.state });
+        cache.set(path, { bytes: data.length, plainBytes, digest: hash(data), state: result.state });
       }
-      return { state: result.state, incremental: !!reuse };
+      return { state: result.state, valid: result.valid, incremental: !!reuse };
     },
   };
 };
 
-export const appendJsonlBatch = (path: string, values: unknown[]): string => {
+// 普通追加返回增量文本，归档时返回校验过的整份物理字节，供持锁调用者更新前缀检查点。
+export const appendJsonlBatch = (path: string, values: unknown[]): string | Buffer => {
   if (values.length === 0) return "";
   ensureDir(dirname(path));
   const sealed = sealPartialLine(path);
@@ -106,17 +110,19 @@ export const appendJsonlBatch = (path: string, values: unknown[]): string => {
   for (const value of values) {
     const line = `${JSON.stringify(value)}\n`;
     if (buffer.length > 0 && buffer.length + line.length > 1024 * 1024) {
-      appendFileSync(path, buffer);
+      appendFileSync(path, buffer, { mode: 0o600 });
       written += buffer;
       buffer = "";
     }
     buffer += line;
   }
   if (buffer.length > 0) {
-    appendFileSync(path, buffer);
+    appendFileSync(path, buffer, { mode: 0o600 });
     written += buffer;
   }
+  // 追加已提交，归档失败不能把成功误报为写入失败。
+  try { return packLog(path) ?? written; } catch { /* 下次追加时重试。 */ }
   return written;
 };
 
-export const appendJsonl = (path: string, value: unknown): string => appendJsonlBatch(path, [value]);
+export const appendJsonl = (path: string, value: unknown) => appendJsonlBatch(path, [value]);

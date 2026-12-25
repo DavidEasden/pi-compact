@@ -20,7 +20,7 @@ const CANDIDATE_RULES: Array<{ kind: "preference" | "constraint" | "decision"; d
   { kind: "constraint", durable: /(?:以后|今后|始终|任何情况下|本项目|这个项目|项目中|always|never|for this project|in this project|from now on)/i, explicit: /(?:必须|不得|禁止|不允许|不要|不能|只能|must(?: not| always)?|never|do not|don't|only use|avoid)/i },
   { kind: "decision", durable: /(?:本项目|这个项目|项目中|长期|默认|将继续|for this project|in this project|going forward|by default)/i, explicit: /(?:决定|采用|选用|选择|使用|decided to use|we will use|adopted)/i },
 ];
-const durableCandidates = (text: string): Array<{ kind: "preference" | "constraint" | "decision"; content: string }> => {
+export const durableCandidates = (text: string): Array<{ kind: "preference" | "constraint" | "decision"; content: string }> => {
   const sentences = text.split(/(?<=[。！？；;؟])\s*|(?<=[.!?])\s+(?=\p{Lu})|\n+/u).map((part) => part.trim()).filter(Boolean);
   const candidates: Array<{ kind: "preference" | "constraint" | "decision"; content: string }> = [];
   for (const sentence of sentences) {

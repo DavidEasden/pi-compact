@@ -4,24 +4,24 @@
 
 A long-term memory, deterministic session-compaction, and exact-history-recall extension for [Pi](https://pi.dev/).
 
-The core of `pi-compact` is long-term memory. Compaction manages window capacity: history remains recoverable, and durable memory can be reconstructed after compactions, restarts, and context-window switches, then queried through tools on demand. The extension does not call an LLM or embedding service by default; the checkpoint carries a bounded handoff with source entry IDs, available on the first model request after compaction. A separate session-scoped summary indexes the evidence. That summary can restore context but is not a semantic conclusion. Original session entries remain the source of truth and can be re-read through the recall tool or command.
+Install once and continue working as usual. By default, pi-compact remembers useful preferences **within the current project**. It does not need a setup command or an extra LLM call. Choose `off` for session-only recovery or opt into `global` for shared preferences in [Configuration](#configuration). Pi retains the original session; the extension builds bounded handoffs and a searchable evidence index, not verified conclusions.
 
 ## Features
 
-- Stores an append-only memory event log under `.pi/pi-compact/`; current memory is rebuilt by a pure projector, and older events cannot silently overwrite newer state.
+- Keeps a local, hash-chained event log outside the repository. Compressed segments preserve event order and original bytes; only rebuildable caches are evicted for space.
 - Users write authoritative memory with `/remember`, `/memories`, and `/forget`. Model proposals stay provisional and never become active or pinned by themselves.
 - The extension restores relevant text in the outgoing request. Models can also query history through tools on demand. After a successful compaction, the extension builds a session-scoped structured work summary from the primary records involved in that compaction, keeping excerpts, files, and entry IDs; the summary accumulates only along the current branch's compaction chain, can be injected on `before_agent_start` for the current session, and can be searched through the recall tool. It is an index of original text, not semantic inference or a verified conclusion. The extension registers no `context` hook. Authoritative long-term memory still injects only pinned/active records the user wrote with `/remember`.
 - Takes over Pi's native `/compact` command and normal `manual`, `threshold`, and `overflow` compactions.
 - Reuses Pi's own boundary calculation, token accounting, persistence, and recovery flow. The checkpoint carries audit metadata and a bounded handoff.
-- Records a WindowManifest (`windowId`, parent window, retained boundary, `sourceCount`, `sourceHash`, `previousHash`).
+- With memory enabled, records a WindowManifest (`windowId`, parent window, retained boundary, `sourceCount`, `sourceHash`, `previousHash`).
 - Verifies that tool calls and tool results are fully paired before compacting; on unsafe boundaries it falls back to an earlier safe boundary first and only cancels when no safe boundary exists, to avoid breaking context.
-- Produces a deterministic event ledger and never infers work completion or semantic conclusions. Rule-derived records aggregate the files seen in a window into a single record and also extract commands, exit codes, and test counts, plus user sentences carrying explicit durability markers; they stay provisional with provenance and are session-scoped. `/pi-compact-gc` resolves expired or rule-derived provisional records by appending resolve events.
+- Produces a deterministic event ledger and never infers work completion or semantic conclusions. Post-compaction session records aggregate the files seen in a window into a single record and also extract commands, exit codes, and test counts, plus user sentences carrying explicit durability markers; they stay provisional with provenance and are session-scoped. `/pi-compact-gc` resolves expired or rule-derived provisional records by appending resolve events.
 - History records distinguish `primary` vs `derived`: `compaction` and `branch_summary` are derived and can be filtered with `sourceClass`; thinking remains in `raw` but not in default search text.
 - Provides the `pi_compact_recall` tool with list/search/read, entry-ID lookup, keyword search, file-path and kind filters, pagination, and raw-entry replay. Long raw entries support `offset`/`rawLimit`.
 - Keyword search uses Unicode normalization, ICU segmentation, and low-weight morphological fallback across supported scripts. Optional local semantic retrieval is enabled only by the process environment variable `PI_COMPACT_EMBED_MODEL`, and is blended with keyword ranking.
 - Provides the `/pi-compact-recall` command, which displays results through the UI without triggering a model turn.
 - Provides `pi_memory_search`, `pi_memory_read`, `pi_memory_propose`, `pi_memory_update`, and `pi_compact_new_context`.
-- Automatically creates a project-level `.pi/pi-compact.json` config without overwriting existing project or global configs.
+- Reads `piCompact` from Pi settings without creating or rewriting project configuration.
 
 ## Installation
 
@@ -117,21 +117,23 @@ The extension uses Pi's `@earendil-works/pi-coding-agent` API, verified against 
 
 ## Configuration
 
-On first startup, if there is no project config and no global config in the user directory, the extension creates:
+No configuration is required. To change memory scope, merge this field into your **user** settings at `~/.pi/agent/settings.json` (or `$PI_CODING_AGENT_DIR/settings.json`):
 
-```text
-.pi/pi-compact.json
+```json
+{ "piCompact": { "memory": { "mode": "project" } } }
 ```
 
-Config sources are merged field by field (nested objects are also merged per field):
+| Mode | Behavior |
+| --- | --- |
+| `off` | No extension memory reads, writes, injection, maintenance or persistent indexes. The four `pi_memory_*` tools are hidden. Compaction, current-session recovery, `pi_compact_recall` and `pi_compact_new_context` remain available. |
+| `project` (default) | Share project memory across sessions in the same Git worktree. Outside Git, use the canonical working directory. Separate worktrees and nested repositories have separate stores. |
+| `global` | Add a separate store for general preferences. Project knowledge, session indexes and existing project memories stay local. |
 
-1. Built-in defaults
-2. Global `~/.pi/agent/pi-compact.json`
-3. Current project `.pi/pi-compact.json`
+Only user settings can enable global sharing. A trusted project's `.pi/settings.json` can narrow the scope using the same syntax, never widen it. For example, `off` at user level plus `global` in a project still means `off`. Untrusted projects, invalid modes and unreadable or malformed native settings disable memory. Switching modes does not delete or promote records and does not change Pi's own session persistence.
 
-Only fields actually present with a valid type override lower layers; invalid values and unknown fields are ignored, so a project config can override a single field without discarding the rest of the global config. Config files are cached by stat fingerprint and re-read only when they change. If a config file cannot be parsed as JSON, the extension keeps that file's last valid parsed config when the running process already cached one, otherwise it ignores that file; in both cases it shows a UI warning once per distinct warning and continues with the remaining layers. A malformed project config therefore no longer hides the global config.
+Other fields merge in order: defaults, user configuration, then trusted project configuration (worktree root followed by the current directory). At each level, native `settings.json` fields take precedence over legacy `pi-compact.json` fields. File fingerprints avoid repeated parsing. For parse failures a warning is shown once and unrelated fields use the last valid values when available. Existing legacy settings are read without being rewritten.
 
-Default config:
+Defaults **inside** `piCompact` (legacy files use this object directly):
 
 ```json
 {
@@ -153,6 +155,7 @@ Default config:
     "batchSize": 8
   },
   "memory": {
+    "mode": "project",
     "enabled": true,
     "pinnedInjection": true,
     "hintMaxChars": 4000,
@@ -174,7 +177,7 @@ Config fields:
 
 | Field | Default | Description |
 | --- | ---: | --- |
-| `enabled` | `true` | Enables compaction takeover; recall tools remain available and memory is controlled by `memory.enabled` |
+| `enabled` | `true` | Enables compaction takeover; recall tools remain available and memory access is controlled by `memory.mode` |
 | `overrideDefaultCompaction` | `true` | Whether to take over Pi's normal compaction; when disabled, the default compaction is kept |
 | `summaryMaxChars` | `12000` | Maximum character count of the deterministic checkpoint text |
 | `autoRecall` | `true` | Restore relevant text from the current branch after compaction. `false` disables automatic recovery, not explicit lookup |
@@ -189,11 +192,12 @@ Config fields:
 | `activeContext.targetChars` | `32000` | Soft target in eligible tool-text characters; capped at 1000000 |
 | `activeContext.keepRecent` | `10` | Recent tool turns exempt from masking; capped at 1000 |
 | `activeContext.batchSize` | `8` | Tool turns per batch; capped at 1000 |
-| `memory.enabled` | `true` | Enables durable memory commands, tool reads/writes, and rule derivation |
-| `memory.pinnedInjection` | `true` | Append user-authored pinned/active authoritative memories to the system prompt on `before_agent_start`. Provisional, rule-derived, and model-proposed records are never injected. Requires `memory.enabled` |
-| `memory.hintMaxChars` | `4000` | Character budget for the authoritative-memory hint injected on `before_agent_start` |
-| `memory.deriveOnCompact` | `true` | Write rule-derived provisional records into the current session after a successful compaction (one aggregated `files:` record for the window, plus commands, exit codes, test counts, and user sentences with durability markers); never shared across sessions |
-| `window.manifest` | `true` | Write WindowManifest and the window event log after successful compaction; cancellation writes neither |
+| `memory.mode` | `"project"` | Scope: `off`, `project` or `global` |
+| `memory.enabled` | `true` | Compatibility switch. Use `mode` for new settings; `false` disables memory in native settings |
+| `memory.pinnedInjection` | `true` | Add only user-authored pinned/active memories to the system prompt. Turning this off also disables per-request observations |
+| `memory.hintMaxChars` | `4000` | Authority hint budget in characters; the separate observation hint is capped at the smaller of this and 1200 |
+| `memory.deriveOnCompact` | `true` | Enable automatic observations and post-compaction session-only provisional facts |
+| `window.manifest` | `true` | With memory enabled, write the window log only after successful compaction |
 | `sessionSummary.enabled` | `true` | Whether to generate a deterministic work summary for the current session after a successful compaction and expose it to the summary tool |
 | `sessionSummary.inject` | `true` | Embed a handoff in new checkpoints and supplement it with current-branch evidence on subsequent requests. Turning this off selects pointer-only mode for new checkpoints. Existing entries retain their original content |
 | `sessionSummary.maxChars` | `6000` | Shared character budget for the checkpoint handoff and supplemental summary, fitted at whole JSON items |
@@ -212,7 +216,7 @@ Before formal compaction, `context_with_system` only substitutes long tool text 
 1. Identical results for the same tool and arguments use a `same` reference to visible full text. Small changes to `read` use a `delta`: in the result of `baseCallId`, replace `deleteLines` lines at the one-based `startLine` with `insertLines`. Ranges are part of the arguments. Deltas never point to other deltas. Substitutions must save at least 35% in characters. An immediate retry with the same result on the next tool turn gets full text.
 2. Each assistant message with tool calls counts as one turn, even for parallel calls. With defaults, the first budget check is at turn 18, then every eight turns. If eligible text still exceeds the soft target, the oldest complete batches are candidates for `masked` pointers. The last ten turns are exempt.
 3. The latest visible user message can protect older results by naming a path, function or error code such as `archive/Q03.txt`, `route()` or `ERR_TIMEOUT`. Matching uses tool paths, commands, search patterns and output text. References such as “the second file” also protect the corresponding `read` result. Protected results can still use `same` and `delta`. A new request can bring a previously masked result back into view; appending tools within the same batch does not by itself change earlier representations.
-4. Masking is skipped if the net character savings over eight requests would not cover one estimated recall of the largest masked result and replay of the settled context. This heuristic accounts for pointers, restored full snapshots and pagination under `recallMaxChars`, not provider token counts or caching. The character target is not a hard limit.
+4. Mask only when estimated savings over eight requests exceed the cost of recalling any one candidate. Replay includes the complete raw entry, escaping, page headers, earlier pages and the settled context. With at least two valid recent usage reports for the same model (up to four), cache reads and available price ratios reduce expected savings. Missing usage falls back to character estimates. This is neither a billing estimate nor a hard token limit.
 5. All three forms include an `entryId` for `pi_compact_recall` with `action:read`, `entryIds` and `raw:true`. Masking may require extra calls. Set `activeContext.mask: false` for reversible in-context substitutions only. This does not change Pi's compaction threshold or guarantee unchanged model behavior or provider cache hits.
 
 ### Compact now
@@ -228,11 +232,24 @@ With handoff injection enabled, optional instructions prioritize matching excerp
 
 Pi's native `/compact` command calls its normal compaction flow. When `enabled` and `overrideDefaultCompaction` are both `true`, this extension receives the `session_before_compact` event and replaces Pi's default LLM summary with its deterministic checkpoint. The extension does not register a separate compaction command. When `enabled` or `overrideDefaultCompaction` is `false`, `/compact` keeps Pi's default summary behavior.
 
+### Automatic memory and storage
+
+After a successful turn, the extension checks interactive or RPC input against the committed user message. Short, durable statements about response language, package manager, programming language, reading before editing or database choice can become **provisional observations**. It skips questions, examples, suspected secrets and ambiguous topics using heuristics. It does not learn these preferences from tool output or assistant messages. Automatic global sharing requires the entire input to be a single allowlisted preference sentence. A preference mixed with other instructions stays in the project.
+
+Repeating the same statement does not append a duplicate. A correction replaces the prior observation for that topic in the same scope. A relevant excerpt can appear just before the current user message in the outgoing request only, not in the system prompt or saved Pi history. Current instructions and confirmed memory take precedence; project observations precede global ones. Observations are unverified, expire after 30 days and never promote themselves to authoritative memory.
+
+Data is local under `~/.pi/agent/pi-compact/` (or `$PI_CODING_AGENT_DIR/pi-compact/`):
+
+- `projects/<SHA-256 of project path>/memory.jsonl` holds project and session events; `global/memory.jsonl` holds shared preferences. `windows.jsonl` and `sessions/<session hash>.jsonl` are rebuildable project caches.
+- The `.jsonl` names are retained, but files can contain binary gzip frames followed by an appendable JSONL tail. At 64 KiB the tail is compressed in chunks, checked by digest and byte comparison, and atomically replaced only if smaller. Idle maintenance can also compress smaller memory logs. This is compression, not encryption. Do not edit the files as plain text.
+- Idle cleanup resolves expired candidates and evicts old rebuildable caches (14 days since modification, soft budgets of 2 MiB per project and 32 MiB total, at most 32 files per sweep). These are **not** limits on authoritative memory or Pi sessions. Missing indexes can be reconstructed in memory from matching branch projections and checkpoint hashes.
+- On upgrade, a complete, unlocked legacy `.pi/pi-compact/memory.jsonl` at the project root is copied only when the new log is absent. Originals remain untouched. Arbitrary subdirectory logs are not merged. Automatic writes skip busy locks without polling. Failed observation writes may remain temporary in this process; repeated failures trigger a warning.
+
 ### Authoritative long-term memory
 
-Durable memory lives in `.pi/pi-compact/memory.jsonl` under Pi's `ctx.cwd` workspace directory. Sessions started with the same cwd share `workspace` memories; a different cwd gets a separate store, even when the session IDs match. The extension does not infer a Git root. `session` memories are visible only in the session that created them. The public scopes are `workspace` and `session`; old `project` and `user` event scopes are projected as `workspace` without rewriting the append-only log. User writes are authoritative; model proposals are always provisional and become active/pinned only after the user confirms them with `/remember`. The extension cannot guarantee that the model will obey these memories.
+Commands are optional. `/remember` defaults to `scope:workspace` (this project). `scope:session` requires the creating session; `scope:global` requires global mode and an explicit user write. Legacy `project` and `user` scopes remain project-local. Models cannot propose global records. Only user-confirmed active or pinned records enter the authority section.
 
-Appends to `memory.jsonl` (and `windows.jsonl`) are guarded by a per-log synchronous file lock (`.pi/pi-compact/memory.jsonl.lock`, `windows.jsonl.lock`) so concurrent Pi processes cannot interleave the read-last → compute-seq → append sequence and lose events. `PI_COMPACT_LOCK_TIMEOUT_MS` is only a bounded wait timeout (mainly for tests), not a live-lock lease: a lock whose owner PID is still alive is never reclaimed because of age. Crash recovery deletes a lock only when the owner PID is known dead, when stored start time and the live process start time are both readable and differ (PID reuse), or when this process can prove from start time that it left the lock behind and does not currently hold it. Linux reads `/proc/<pid>/stat`; macOS and other available Unix platforms try synchronous `ps` with `TZ=UTC`; Windows tries standard OS facilities such as PowerShell `Get-Process` StartTime. Start-time identity is best-effort — not every platform can read it, and any failure is treated as unverified. Unparsable, empty, or otherwise invalid lock metadata is not deleted within a grace period (it may be a concurrent create/write window); after the grace period (`PI_COMPACT_STALE_LOCK_GRACE_MS`, default 1000 ms, mainly for tests) it is reclaimed as a crash leftover so an empty lock file cannot deadlock writes forever. Within the grace period, unverified identity waits until the timeout and throws a clear error that owner metadata could not be verified or the lock is still held, and that the write did not complete. Manual deletion of the `.lock` file remains the explicit recovery path. The lock is reentrant within a process and is always released when the transaction ends. Release and reclaim require the lock file's owner token to match, and also the pid/startTime when those fields are present; missing expected metadata or a mismatch never deletes another owner's lock. Write failures throw explicit errors that surface to the user or model — a write is never reported as successful after a failure.
+Appends to `memory.jsonl` (and `windows.jsonl`) are guarded by a per-log synchronous file lock (`memory.jsonl.lock`, `windows.jsonl.lock`) so concurrent Pi processes cannot interleave the read-last → compute-seq → append sequence and lose events. `PI_COMPACT_LOCK_TIMEOUT_MS` is only a bounded wait timeout (mainly for tests), not a live-lock lease: a lock whose owner PID is still alive is never reclaimed because of age. Crash recovery deletes a lock only when the owner PID is known dead, when stored start time and the live process start time are both readable and differ (PID reuse), or when this process can prove from start time that it left the lock behind and does not currently hold it. Linux reads `/proc/<pid>/stat`; macOS and other available Unix platforms try synchronous `ps` with `TZ=UTC`; Windows tries standard OS facilities such as PowerShell `Get-Process` StartTime. Start-time identity is best-effort — not every platform can read it, and any failure is treated as unverified. Unparsable, empty, or otherwise invalid lock metadata is not deleted within a grace period (it may be a concurrent create/write window); after the grace period (`PI_COMPACT_STALE_LOCK_GRACE_MS`, default 1000 ms, mainly for tests) it is reclaimed as a crash leftover so an empty lock file cannot deadlock writes forever. For explicit writes within the grace period, unverified identity waits until the timeout and throws a clear error that owner metadata could not be verified or the lock is still held, and that the write did not complete. Manual deletion of the `.lock` file remains the explicit recovery path. The lock is reentrant within a process and is always released when the transaction ends. Release and reclaim require the lock file's owner token to match, and also the pid/startTime when those fields are present; missing expected metadata or a mismatch never deletes another owner's lock. Explicit write failures throw explicit errors that surface to the user or model — a write is never reported as successful after a failure.
 
 When reading either log, events must form an unbroken chain: `seq` starts at 1 and increases by exactly one, `prevHash` must equal the previous accepted event's hash, and each event's own hash must be correct. Reading stops at the first invalid, duplicated, skipped, or tampered event and only replays the trusted prefix. Once such an event exists, further appends to that log are rejected with an explicit error: the user must repair the log by hand before writing again, and the extension never truncates or rewrites the log to hide the problem. An unparsable half-line at EOF is still tolerated — it is skipped on read and the next append seals it, so a crash mid-write remains recoverable.
 
@@ -249,7 +266,7 @@ Appends hold the log lock and validate the existing chain before writing. A proc
 /pi-compact-gc derived
 ```
 
-`/remember` accepts `pin`, `kind:`, `scope:`, `priority:`, and `supersede:<id>`. `/memories` can filter by `status:`, `kind:`, and keywords. `/forget` marks a memory as resolved so it leaves default memory queries. `/pi-compact-gc` resolves provisional records without deleting or rewriting the log: by default it resolves model- or rule-authored provisional records older than the 30-day TTL; with `derived` it resolves all rule-derived provisional records (including the aggregated `files:` record). User-authored memories are never touched; old events remain in the log and each cleanup appends resolve events. These commands only perform deterministic local writes and UI notifications; they do not trigger a model turn.
+`/remember` accepts `pin`, `kind:`, `scope:`, `priority:`, and `supersede:<id>`. `/memories` can filter by `status:`, `kind:`, and keywords. `/forget` marks a memory as resolved so it leaves default memory queries. `/pi-compact-gc` resolves provisional records in this project without deleting their history: by default it resolves model- or rule-authored provisional records older than the 30-day TTL; with `derived` it resolves all rule-derived provisional records (including the aggregated `files:` record). User-authored memories are never touched; old events remain in the log and each cleanup appends resolve events. These commands only perform deterministic local writes and UI notifications; they do not trigger a model turn.
 
 Memory tools:
 
@@ -261,15 +278,15 @@ Memory tools:
 | `pi_memory_update` | Can only edit/resolve the model's own provisional proposals |
 | `pi_compact_new_context` | Requests compaction after all tools in the batch finish, then resumes the task on success; if unsupported, suggests `/compact` |
 
-Rule-derived memories have `author=rule` and provenance, stay provisional, and are not user-confirmed facts. They use `scope=session` and are visible only in the session that produced them. Files seen in a window are aggregated into one `files:` provisional record; when a new aggregated record is created, previous live `rule:file`/`rule:files` provisional records in the same session are resolved, so the default list keeps a single current file-set record. Commands, exit codes, and test counts are extracted as before. Beyond those, the extractor only picks short user sentences carrying durability markers such as “prefer”, “by default”, “always”, or “in this project”, classifying them as preference, constraint, or decision. It does not analyze assistant narration, does not infer long-term preferences from ordinary requests, and skips suspected credential content. Without a valid session ID nothing is derived. Records stay provisional until the user confirms them and are never injected as authoritative memory; legacy rule-derived workspace provisional records are marked resolved on the next successful compaction, while user-written records are untouched.
+Post-compaction session facts have `author=rule` and provenance, stay provisional, and are not user-confirmed facts. They use `scope=session` and are visible only in the session that produced them. Files seen in a window are aggregated into one `files:` provisional record; when a new aggregated record is created, previous live `rule:file`/`rule:files` provisional records in the same session are resolved, so the default list keeps a single current file-set record. Commands, exit codes, and test counts are extracted as before. Beyond those, the extractor only picks short user sentences carrying durability markers such as “prefer”, “by default”, “always”, or “in this project”, classifying them as preference, constraint, or decision. It does not analyze assistant narration, does not infer long-term preferences from ordinary requests, and skips suspected credential content. Without a valid session ID nothing is derived. Records stay provisional until the user confirms them and are never injected as authoritative memory; legacy rule-derived workspace provisional records are marked resolved on the next successful compaction, while user-written records are untouched.
 
-Durable-memory writes are bounded. A memory body over `8000` characters is rejected rather than truncated. `sourceEntryIds` are deduplicated and capped at `64` entries / `4096` characters, with truncation reported in the tool result. Model proposals with identical content in the same scope (and session, for `scope:session`) are written once. Provisional records authored by the model or rules leave default lists and search after `30` days; explicit `status:provisional` queries still return them, and user-authored records never expire this way. Memory search and read output is capped at `16000` characters including JSON metadata and escaping; search excerpts are limited to `600` characters per body, and omitted content can be read by ID.
+Durable-memory writes are bounded. A memory body over `8000` characters is rejected rather than truncated. `sourceEntryIds` are deduplicated and capped at `64` entries / `4096` characters, with truncation reported in the tool result. Model proposals with identical content in the same scope (and session, for `scope:session`) are written once. Provisional records authored by the model or rules leave default lists and search after `30` days; explicit `status:provisional` queries return them until cleanup resolves them, and user-authored records never expire this way. Memory search and read output is capped at `16000` characters including JSON metadata and escaping; search excerpts are limited to `600` characters per body, and omitted content can be read by ID.
 
 With `debug=true`, the extension logs summary/derivation candidate counts, characters and token estimates, elapsed time, failure categories, and — at Pi's `before_provider_request` boundary — payload and stable-prefix hashes and lengths; assistant usage records the provider-reported `input`/`output`/`cacheRead`/`cacheWrite`. Logs never contain prompt or memory body text. Hash/prefix stability only verifies the provider payload the extension actually observes; `cacheRead`/`cacheWrite` are provider-reported values, and whether they yield real cost savings still depends on the provider and server implementation, which the extension does not guarantee.
 
 ### Inspect status
 
-`/pi-compact-status` is a read-only diagnostic command. It reports the effective switches (`enabled`, `memory`, `summary`, `debug`), memory and window log event counts, row counts and file sizes, the current session's summary event and evidence counts, and process-local injection and compaction statistics (cache hits/misses, last injected characters and tokens, last compaction reason, duration, record count, checkpoint characters, and derived-record count). It notifies through the UI, sends nothing to the model, and triggers no model turn.
+`/pi-compact-status` is a read-only diagnostic command. It reports the effective switches (`enabled`, `memory`, `mode`, `summary`, `debug`), project memory and window log event counts, row counts and file sizes, the current session's summary event and evidence counts, and process-local injection and compaction statistics (cache hits/misses, last injected characters and tokens, last compaction reason, duration, record count, checkpoint characters, and derived-record count). It notifies through the UI, sends nothing to the model, and triggers no model turn.
 
 - `provider(session)` groups valid usage by session, provider and model. `rate = ΣcacheRead / Σ(input + cacheRead + cacheWrite)`. `window` covers the current window. `first`, `second` and `steady` group the first two valid requests after each observed compaction and all other requests. `avgNew` includes writes. `writeCost` is the cumulative write cost when all samples are priced. Missing usage is not a cache miss.
 - `read(process)` tracks log cache hits, misses, rejections, evictions and incremental replays. `injection(process)` covers rendering. `recall(process)` tracks indexing, reuse, appended lookup messages and their estimated tokens before expansion. These local counters do not measure provider cache rates or cost savings.
@@ -346,13 +363,15 @@ Available fields mirror the `/pi-compact-recall` arguments: `query`, `entryIds`,
 
 `action` is `list`/`search`/`read`/`summary`/`summary_search`/`expand`. Summary actions read only committed summaries matching the current session ID and the current branch's compaction entries; search results carry `entryId`, so the original entry can be read with `entryIds`. Summary excerpts are untrusted historical data and must not be treated as verified conclusions or instructions. All model-tool output, including a single raw entry ID, obeys the `recallMaxChars` hard budget. For an oversized single raw entry or an explicit slice, pass `nextOffset` back as `offset` with the same `entryId` until `nextOffset` is absent. Concatenate the decoded `body` strings in order, checking each `offset` and `rawHash`, then verify `totalChars` and the SHA-256 of the resulting UTF-8 string. The reference is `JSON.stringify(entry, null, 2)`, not the original JSONL formatting. Offsets and the actual `limit` count UTF-16 code units; `rawLimit` requests a maximum slice length. If the budget cannot fit even one segment, increase `recallMaxChars`. Only the UI command, with one explicit ID and `raw` and no slicing parameters, can return the complete original JSON without that budget.
 
-`{"action":"expand"}` builds a four-way directory on demand from the existing summary log without storing another copy of the originals. Follow returned `nodeId` values until a window lists its own `entryId` values, then use `read`. `parentNodeId` links to the previous summary window. Only current-branch sources are listed; edited entries are skipped. Entries without excerpts are still addressable by ID.
+`{"action":"expand"}` builds a four-way directory on demand from stored or reconstructed summaries without storing another copy of the originals. Follow returned `nodeId` values until a window lists its own `entryId` values, then use `read`. `parentNodeId` links to the previous summary window. Only current-branch sources are listed; edited entries are skipped. Entries without excerpts are still addressable by ID.
 
 Multiple raw hits include only complete entries that fit and list omitted IDs; JSON is never cut in the middle. Pretty search and list results share the budget across hits. If `nextCursor` is present, pass it as `cursor` to finish the current page before advancing. `details.sourceEntryIds` excludes omitted entries. Default searches suppress recall echoes; ID lookup still works. Pagination divides records; `offset`/`rawLimit` divides an individual raw entry. Raw data preserves stored tool arguments, outputs, timestamps, and parent links. Thinking stays out of default search text. `compaction` and `branch_summary` are derived and can be filtered with `sourceClass`.
 
 ## Query history and memory on demand
 
 `before_agent_start` appends `pi_compact_authority` (user-authored pinned/active memories) before `pi_compact_context` (window pointer and supplemental summary). The latter fills gaps in excerpts, files and commands not shown in the checkpoint. Queries, token estimates and per-turn hints stay out of both sections. There is no `context` hook.
+
+For progress and next-step questions, recovery groups requests, plans, task snapshots and checks by task. It does not transfer a check to a different request just because it came later. A subsequent successful edit invalidates the earlier check. `completeness.missing` lists missing evidence; complete evidence does not mean the work passed. Multi-term lookups favor terms near each other in a long source. Timeline questions can include adjacent visible messages within the same request and budget.
 
 After extension-managed compaction, `autoRecall` works with `sessionSummary.enabled` and `sessionSummary.inject`. Whole-token matching is used for paths, identifiers, and error codes. When a query names a decision topic, matching decisions take priority over newer unrelated decisions. Read calls retain their requested path, offset, and limit so line-number questions resolve against absolute file lines across paged reads. An indirect reference to the original task is followed only when the first substantive task points to one unambiguous read path; otherwise recovery is skipped rather than guessed. A bare “continue” or automatic resume can reuse the last substantive task, not trigger a broad history search.
 
@@ -379,7 +398,7 @@ During compaction:
 3. Builds a checkpoint with `compactor`, `sourceCount`, `sourceHash` and `keptEntryId`. With `sessionSummary.enabled`, `sessionSummary.inject` and a session ID, `handoff.items` prioritizes initial requests, corrections, user decisions and recent checks. Each item cites an `entryId`. Paired results can also cite their `callEntryId`. Long logs retain diagnostic lines and final statistics. The complete checkpoint with a handoff fits within `min(3000, summaryMaxChars, sessionSummary.maxChars)` characters after escaping. Smaller budgets shorten excerpts, drop lower-priority items and finally fall back to a pointer.
 4. Stores `sourceEntryIds`, `sourceHash`, `sourceRecordCount`, `keptEntryId`, `omittedRecordCount`, `checkpointChars`, `summaryMaxChars`, `isSplitTurn`, and `estimatedTokensAfter` (character count / 4, rounded up; not provider usage). Pi computes its own context-wide post-compaction estimate; the extension does not invent billed usage.
 5. Previews each candidate compaction with Pi 1.7.0's `buildSessionProjection()`, checking the retained tail after omissions and replacements. Results must follow their calls, and ordinary calls must have results; the replaced prefix does not block compaction. Unsafe boundaries fall back only to earlier candidates in the current compaction window, after previewing each candidate. No safe boundary, failed projection, or an aborted request cancels compaction without falling back to LLM summarization. Pi's `error`/`aborted` assistant states may have calls without results. Once validation passes, checkpoint generation errors degrade to pointer JSON; a changed boundary gets a recomputed `isSplitTurn`.
-6. Only after Pi commits compaction and emits success does the extension generate and append a window manifest under the log lock. Window IDs bind the session and actual compaction entry, so repeated events do not append duplicates. Rule-derived memories are also written after success, along with a session-scoped deterministic work summary that accumulates along the current branch's compaction chain and keeps excerpts, files, and entry IDs under `.pi/pi-compact/sessions/` in a hash-named per-session log. Cancellation and failure leave no window, derived records, or summary. Legacy `details.window` remains readable; new manifests live in `.pi/pi-compact/windows.jsonl`.
+6. With memory enabled, only a successful Pi compaction can append the window manifest, session facts and summary deltas to project storage. Window IDs bind the session and actual compaction entry. Legacy `details.window` remains readable. Canceled or failed compactions do not write these records.
 
 Each `handoff.items` entry links the reported state directly to its source:
 
@@ -420,6 +439,8 @@ npm run bench
 npm run bench:quality
 ```
 
+`bench` measures 100 batches of 50 synthetic events, checks replayed byte length and event count, and reports physical size, write p95, cold injection and 500 warm injections (p50/p95). Tests and benchmarks use an isolated temporary home.
+
 `bench:quality` checks handoffs at 1, 5, 10 and 20 windows, Recall@5/10, ID retrieval and warm local caches with 3000 memories. It uses synthetic data without contacting a model. An independent recovery fixture measures top-1 exact-source and exact-passage recovery, budgeted recovery and false expansions across technical identifiers, paged reads, past decisions and original-task references. It also compares a rule-based agent’s first and post-recall actions, exact arguments and reversible source recovery on synthetic build manifests. Input estimates include extra recall requests and retransmission; they do not represent real model task success, cache hits or billing. These synthetic metrics are regression signals, not guarantees about ambiguous natural-language requests.
 
 Inspect published contents:
@@ -434,7 +455,7 @@ The published allowlist is `index.ts` and `src/`; npm also automatically include
 
 ```text
 index.ts                 Pi extension entry
-src/config.ts            Config loading, normalization, and scaffolding
+src/config.ts            Pi settings, legacy configuration and scope limits
 src/hooks.ts             Compaction projection validation and session hooks
 src/recall.ts            Recall tool and /pi-compact-recall command
 src/memory.ts            Memory commands and memory/new-window tools
@@ -455,7 +476,12 @@ src/core/ledger.ts       Bounded handoff checkpoint and audit details
 src/core/session.ts      Session entry conversion, sourceClass, search, and raw replay
 src/core/jsonl.ts        Corruption-safe JSONL I/O
 src/core/projector.ts    Pure-function memory event projection
-src/core/store.ts        `.pi/pi-compact/` event logs
+src/core/store.ts        Hash-chained event logs and legacy import
+src/core/paths.ts        Worktree identity and storage roots
+src/core/segments.ts     Verified gzip frames and active JSONL tail
+src/core/atomic.ts       Validated atomic file replacement
+src/core/maintenance.ts  Idle maintenance and cache budgets
+src/core/observations.ts Provisional preferences and relevance filtering
 src/core/window.ts       WindowManifest and hash chain
 src/core/summary.ts      Deterministic session-summary extraction, isolated storage, accumulation, and search
 src/core/working.ts      Authoritative-memory hint rendering
@@ -478,6 +504,7 @@ Verified so far:
 - Deterministic memory-event replay, supersede/pin, EOF half-line tolerance, and rejected appends after a chain break.
 - Window hash chain, memory command/tool entry points, and sliced long-raw reads.
 - Compaction boundary checks for tool calls and tool results.
+- Mode restrictions, worktree isolation, off-mode recovery, global preference filtering, locked legacy imports, lossless archiving, corruption handling and cache eviction.
 - Config scaffolding, field-level merging of global and project configs, ignored invalid fields, malformed-JSON last-valid retention with one-time UI warnings, and normalization of memory/window/sessionSummary.
 - Trusted-prefix append checkpoints (incremental verification, prefix tampering/truncation fallback), batched create+pin/supersede+pin writes, aggregated `files:` derivation with old file-record replacement, and `/pi-compact-gc` resolve-only cleanup.
 - `manual`, `threshold`, and `overflow` compaction reasons plus aborted requests, via simulated hook events.

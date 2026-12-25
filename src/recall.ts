@@ -1,11 +1,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { recoverSummaries } from "./hooks.ts";
 import { loadConfig } from "./config.ts";
 import { clip, snippetAround } from "./core/content.ts";
 import { hashText } from "./core/jsonl.ts";
 import { indexedBranch, listRecords, rawEntryText, rawSegment, recordsForEntryIds, recordsFromEntries, searchRecords } from "./core/session.ts";
 import { expandSummary } from "./core/summary-index.ts";
-import { formatSessionSummary, renderSessionSummarySearch, sessionSummaryForBranch, sessionSummaryLogPath, summaryReader } from "./core/summary.ts";
+import { formatSessionSummary, renderSessionSummarySearch, sessionSummaryLogPath, summaryReader } from "./core/summary.ts";
 import { embeddingModel, semanticRanks } from "./core/semantic.ts";
 import type { HistoryRecord, SearchHit, SessionEntryLike, SourceClass } from "./types.ts";
 
@@ -303,8 +304,8 @@ export const parseCommand = (args: string): RecallInput => {
   return result;
 };
 
-const outputFor = async (input: RecallInput, ctx: any, userCommand = false, signal?: AbortSignal) => {
-  const config = loadConfig(ctx.cwd);
+const outputFor = async (pi: ExtensionAPI, input: RecallInput, ctx: any, userCommand = false, signal?: AbortSignal) => {
+  const config = loadConfig(ctx.cwd, ctx, pi);
   if (input.action === "summary" || input.action === "summary_search" || input.action === "expand") {
     const sessionId = (() => {
       try {
@@ -315,23 +316,17 @@ const outputFor = async (input: RecallInput, ctx: any, userCommand = false, sign
     const branch = (() => {
       try { return ctx.sessionManager?.getBranch?.() ?? []; } catch { return []; }
     })();
+    const lineage = Array.isArray(branch) ? branch : [];
+    const stored = (() => {
+      if (!config.memory.enabled || !config.sessionSummary.enabled || !sessionId || !lineage.length) return [];
+      try { return summaryReader.read(sessionSummaryLogPath(ctx.cwd, sessionId)).state; } catch { return []; }
+    })();
+    const events = config.sessionSummary.enabled ? recoverSummaries(lineage, stored, config.sessionSummary.maxEvidence) : [];
     if (input.action === "expand") {
-      const lineage = Array.isArray(branch) ? branch : [];
-      const events = (() => {
-        if (!config.sessionSummary.enabled || !sessionId || !lineage.length) return [];
-        // 连续下钻时复用已校验的摘要前缀，未提交过摘要的会话没有日志文件。
-        try { return summaryReader.read(sessionSummaryLogPath(ctx.cwd, sessionId)).state; } catch { return []; }
-      })();
       const formatted = expandSummary(events, lineage, input, config.recallMaxChars);
       return { formatted, source: "session-index", evidenceCount: formatted.count };
     }
-    const compactionIds = branch
-      .filter((entry: any) => entry.type === "compaction" && entry.details?.compactor === "pi-compact")
-      .map((entry: any) => entry.id)
-      .filter((id: unknown): id is string => typeof id === "string");
-    const summary = config.sessionSummary.enabled
-      ? sessionSummaryForBranch(ctx.cwd, sessionId, compactionIds)
-      : undefined;
+    const summary = events.at(-1);
     if (!summary) {
       const text = "pi-compact: 当前 session 没有可用的结构化摘要。";
       return { formatted: { text: text.slice(0, config.recallMaxChars), truncated: text.length > config.recallMaxChars, sourceEntryIds: [] }, source: "session-summary", evidenceCount: 0 };
@@ -381,7 +376,7 @@ export const registerRecall = (pi: ExtensionAPI): void => {
       sourceClass: Type.Optional(Type.Union([Type.Literal("primary"), Type.Literal("derived"), Type.Literal("all")])),
     }),
     async execute(_toolCallId: string, input: RecallInput, _signal: AbortSignal, _onUpdate: unknown, ctx: any) {
-      const result = await outputFor(input, ctx, false, _signal);
+      const result = await outputFor(pi, input, ctx, false, _signal);
       return {
         content: [{ type: "text", text: result.formatted.text }],
         details: {
@@ -400,7 +395,7 @@ export const registerRecall = (pi: ExtensionAPI): void => {
     description: "仅在界面显示历史或当前 session 摘要，不发送给模型；支持 scope:all 与 raw 分段读取",
     handler: async (args: string, ctx: any) => {
       const input = parseCommand(args);
-      const { formatted } = await outputFor(input, ctx, true, ctx.signal);
+      const { formatted } = await outputFor(pi, input, ctx, true, ctx.signal);
       ctx.ui?.notify?.(formatted.text, "info");
     },
   });
