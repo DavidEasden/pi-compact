@@ -40,7 +40,7 @@ test("项目配置按字段覆盖全局配置并合并嵌套对象", () => {
     assert.equal(config.debug, true);
     assert.equal(config.summaryMaxChars, 5000);
     assert.equal(config.recallMaxResults, 7);
-    assert.equal(config.memory.enabled, true);
+    assert.equal(config.memory.enabled, false);
     assert.equal(config.memory.hintMaxChars, 1500);
     assert.equal(config.memory.deriveOnCompact, DEFAULT_CONFIG.memory.deriveOnCompact);
 

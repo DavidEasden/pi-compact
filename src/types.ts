@@ -4,7 +4,8 @@ export type RecordKind = "user" | "assistant" | "tool_call" | "tool_result" | "b
 export type SourceClass = "primary" | "derived";
 export type MemoryKind = "fact" | "preference" | "constraint" | "decision" | "working" | "derived";
 export type MemoryStatus = "provisional" | "active" | "pinned" | "superseded" | "resolved";
-export type MemoryScope = "workspace" | "session";
+export type MemoryMode = "off" | "project" | "global";
+export type MemoryScope = "workspace" | "session" | "global";
 export type LegacyMemoryScope = "project" | "user";
 export type StoredMemoryScope = MemoryScope | LegacyMemoryScope;
 export type MemoryAuthor = "user" | "model" | "rule";
@@ -12,6 +13,7 @@ export type MemoryPriority = "low" | "normal" | "high";
 export type MemoryEventType = "create" | "supersede" | "pin" | "unpin" | "resolve";
 
 export interface MemorySettings {
+  mode: MemoryMode;
   enabled: boolean;
   pinnedInjection: boolean;
   hintMaxChars: number;
@@ -63,6 +65,7 @@ export interface HistoryRecord {
   files: string[];
   /** 仅在分支索引中关联配对 read 的文件区间，不从结果详情猜测路径或起始行。 */
   fileRead?: { path: string; offset: number; limit?: number };
+  fileChange?: string;
   toolCallIds: string[];
   sourceOrdinal: number;
   raw: unknown;

@@ -310,6 +310,18 @@ test("无法解析的遗留锁超过宽限期后自动回收，宽限期内仍�
   }
 });
 
+test("自动写入不抢占活锁，崩溃遗留的锁不要求用户手动清理", () => {
+  const { dir, path, logPath } = tempLock();
+  try {
+    writeLock(path, { pid: process.pid, token: "live", ts: 1 });
+    assert.throws(() => withLogLock(logPath, () => "wrote", false), /繁忙/);
+    assert.equal(readLockInfo(path)?.token, "live");
+    writeLock(path, { pid: 2147483647, token: "dead", ts: 1 });
+    assert.equal(withLogLock(logPath, () => "ok", false), "ok");
+    assert.ok(!existsSync(path));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("Unix ps 启动时间强制 UTC，不受调用方时区影响", () => {
   if (process.platform === "linux" || process.platform === "win32") return;
   const previous = process.env.TZ;

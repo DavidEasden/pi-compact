@@ -115,7 +115,7 @@ export const recordsFromEntries = (entries: SessionEntryLike[], allowedIds?: Set
 interface BranchIndex {
   entries: SessionEntryLike[];
   records: HistoryRecord[];
-  pending: Map<string, { name: string; files: string[]; fileRead?: HistoryRecord["fileRead"] }>;
+  pending: Map<string, { name: string; files: string[]; fileRead?: HistoryRecord["fileRead"]; fileChange?: string }>;
   // 稀疏倒排表只为实际查询过的词构建，每次只扫描新增记录。
   terms: Map<string, { length: number; ids: Set<string> }>;
   weak: Map<string, WeakMap<HistoryRecord, string>>;
@@ -147,7 +147,8 @@ export const indexedBranch = (manager: object, entries: SessionEntryLike[]): His
           && (offset == null || (Number.isSafeInteger(offset) && offset > 0))
           && (limit == null || (Number.isSafeInteger(limit) && limit > 0))
           ? { path, offset: offset ?? 1, limit: limit ?? undefined } : undefined;
-        index.pending.set(part.id, { name: part.name, files: messageFiles({ content: [part] }), fileRead });
+        const fileChange = (part.name === "edit" || part.name === "write") && typeof path === "string" ? path : undefined;
+        index.pending.set(part.id, { name: part.name, files: messageFiles({ content: [part] }), fileRead, fileChange });
       }
     }
     if (message?.role === "toolResult" && message.toolCallId) {
@@ -156,6 +157,7 @@ export const indexedBranch = (manager: object, entries: SessionEntryLike[]): His
       if (call && (!message.toolName || call.name === message.toolName)) {
         record.files = [...new Set([...call.files, ...record.files])];
         if (call.fileRead) record.fileRead = call.fileRead;
+        if (call.fileChange && message.isError === false) record.fileChange = call.fileChange;
         if (HISTORY_TOOL.test(call.name)) record.sourceClass = "derived";
       }
     }

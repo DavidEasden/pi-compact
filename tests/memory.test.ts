@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { DEFAULT_CONFIG } from "../src/config.ts";
@@ -187,7 +187,7 @@ test("锁超时明确报错，死亡进程锁可恢复；无效 metadata 需人�
   const cwd = tempCwd();
   const lockPath = `${memoryLogPath(cwd)}.lock`;
   try {
-    mkdirSync(join(cwd, ".pi", "pi-compact"), { recursive: true });
+    mkdirSync(dirname(lockPath), { recursive: true });
     const previous = process.env.PI_COMPACT_LOCK_TIMEOUT_MS;
     process.env.PI_COMPACT_LOCK_TIMEOUT_MS = "200";
     try {

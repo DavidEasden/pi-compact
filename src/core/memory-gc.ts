@@ -1,6 +1,7 @@
 import type { MemoryRecord } from "../types.ts";
 import { isStaleProvisional } from "./memory-policy.ts";
 import { appendMemoryEvents, loadMemories, withMemoryLogLock } from "./store.ts";
+import type { Store } from "./paths.ts";
 import type { MemoryEventInput } from "./store.ts";
 
 export type MemoryGcMode = "expired" | "derived";
@@ -22,7 +23,7 @@ const gcTarget = (record: MemoryRecord, mode: MemoryGcMode, now: number): boolea
 
 /** 仅追加 resolve 事件，不删除或重写日志；保留完整可审计的哈希链。 */
 export const collectMemoryGarbage = (
-  cwd: string,
+  cwd: Store,
   mode: MemoryGcMode,
   sessionId?: string,
   now = Date.now(),

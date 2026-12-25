@@ -25,6 +25,8 @@ interface Hint {
   isError?: boolean;
   tasks?: ReportedTask[];
   contextRole?: ContextEvidenceRole;
+  relativeTo?: string;
+  position?: "before" | "after";
 }
 
 interface VisibleEvidence {
@@ -166,8 +168,8 @@ const render = (items: Hint[], review?: ContextReview, dependencies: ContextLink
 const reference = (branch: SessionEntryLike[], prompt: string) => {
   const ordinal = readOrdinal(prompt);
   const names = activeTaskTerms(prompt).slice(0, 8);
-  const taskQuery = isTaskContextQuery(prompt) && ordinal == null;
-  const work = ordinal == null && !names.length && !taskQuery ? initialTaskReads(branch, prompt) : undefined;
+  const work = ordinal == null && !names.length ? initialTaskReads(branch, prompt) : undefined;
+  const taskQuery = !work && isTaskContextQuery(prompt) && ordinal == null;
   if (work && work.length !== 1) return;
   const target = ordinal == null ? work?.[0] : readAt(branch, ordinal, prompt);
   if (ordinal != null && !target) return;
@@ -201,6 +203,30 @@ const decisionRows = (corpus: HistoryRecord[], accept: (row: HistoryRecord) => b
     (direct && direct.test(text) ? primary : others).push(row);
   }
   return primary.concat(others);
+};
+
+// 只向同一轮相邻的可见发言展开，不跨请求，不收录工具参数、回声或其他工具结果。
+const timeline = /前后|上下文|来龙去脉|时间线|当时.{0,16}(?:怎么|为何|为什么)|\b(?:timeline|surrounding context|what happened|before and after)\b/i;
+const neighbors = (rows: HistoryRecord[], center: HistoryRecord, accept: (row: HistoryRecord) => boolean) => {
+  const found: Hint[] = [];
+  for (const step of [-1, 1]) {
+    if (step < 0 && center.message?.role === "user") continue;
+    for (let n = 1; n <= 8; n++) {
+      const row = rows[center.sourceOrdinal + step * n];
+      if (!row) break;
+      const role = row.message?.role;
+      if (role === "user" && step > 0) break;
+      if (role !== "user" && role !== "assistant") continue;
+      if (!accept(row)) break;
+      if (!textContent(row.message).trim()) {
+        if (role === "user") break;
+        continue;
+      }
+      found.push({ entryId: row.entryId, kind: role, matched: [], relativeTo: center.entryId, position: step < 0 ? "before" : "after" });
+      break;
+    }
+  }
+  return found;
 };
 
 /** 只持久化索引。当前任务不同，即使来源相同，也可能需要原文中的另一段。 */
@@ -247,12 +273,13 @@ export const recallHint = ({ manager, branch, checkpoint, config, prompt, contex
     : decisions ? decisionRows(corpus, accept, subject)
     : searchRecords(corpus, prompt, { terms, sourceClass: "primary", maxResults: 30, accept, refine });
   const items: Hint[] = [];
+  const expand = !taskContext && timeline.test(prompt);
   for (const row of candidates) {
     let matched: string[];
     if (row.matchedTerms) {
       // 有完整命中时不再用部分命中挤占正文预算。
       matched = row.matchedTerms;
-      if (strong && candidates[0].matchedTerms?.length === terms.length && matched.length < terms.length) break;
+      if (!taskContext && strong && candidates[0].matchedTerms?.length === terms.length && matched.length < terms.length) break;
     } else if (decisions) {
       matched = [subject || "历史决定"];
     } else if (anchors.length) {
@@ -270,6 +297,14 @@ export const recallHint = ({ manager, branch, checkpoint, config, prompt, contex
     items.push(hint);
     const next = render(items, taskContext?.review, taskContext?.links);
     if (next.length > config.autoRecallMaxChars || estimateTokensFromText(next) > 1000) items.pop();
+    if (items.length && expand) {
+      for (const neighbor of neighbors(corpus, row, accept)) {
+        if (items.length >= Math.min(config.recallMaxResults, 5)) break;
+        const withNeighbor = render([...items, neighbor]);
+        if (withNeighbor.length <= config.autoRecallMaxChars && estimateTokensFromText(withNeighbor) <= 1000) items.push(neighbor);
+      }
+      break;
+    }
     if (items.length >= Math.min(config.recallMaxResults, 5)) break;
   }
   if (!items.length && !taskContext) return;
@@ -282,6 +317,7 @@ export const recallHint = ({ manager, branch, checkpoint, config, prompt, contex
   } : undefined;
   const dependencies = taskContext?.links.filter((link) => selected.has(link.from) || selected.has(link.to)) ?? [];
   const content = render(items, review, dependencies);
+  if (content.length > config.autoRecallMaxChars || estimateTokensFromText(content) > 1000) return;
   return {
     customType: AUTO_TYPE, content, display: false,
     details: { sourceEntryIds: [...new Set([...items.map((item) => item.entryId), ...dependencies.flatMap((link) => [link.from, link.to])])],
@@ -389,8 +425,12 @@ export const restoreHint = <T extends { role: string }>(messages: T[], manager: 
   let content = render([], review);
   for (const [i, item] of items.entries()) {
     const row = index.corpus.find((row) => row.entryId === item.entryId && index.usable(row));
-    if (!row || (!ref.taskQuery && named && !named.includes(row))
-      || (!ref.taskQuery && ref.target != null && ref.target !== row.entryId)) {
+    if (item.relativeTo !== undefined) {
+      const center = restored[0]?.entryId === item.relativeTo && index.corpus.find((entry) => entry.entryId === item.relativeTo);
+      if (!center || !timeline.test(prompt) || !neighbors(index.corpus, center, index.usable).some((entry) => isDeepStrictEqual(entry, item))) continue;
+    }
+    if (!row || (!item.relativeTo && !ref.taskQuery && ((named && !named.includes(row))
+      || (ref.target != null && ref.target !== row.entryId)))) {
       if (item.contextRole) missing.add(item.contextRole);
       continue;
     }
@@ -418,7 +458,8 @@ export const restoreHint = <T extends { role: string }>(messages: T[], manager: 
       if (item.contextRole) missing.add(item.contextRole);
       continue;
     }
-    const anchor = passageAnchor(body, prompt, item.matched, row.fileRead);
+    const anchor = item.relativeTo ? (item.position === "before" ? body.length : 0)
+      : passageAnchor(body, prompt, item.matched, row.fileRead);
     if (anchor < 0) {
       if (item.contextRole) missing.add(item.contextRole);
       continue;

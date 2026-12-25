@@ -283,8 +283,7 @@ test("Pi 边界不安全时回退到更早的安全边界而不是取消", async
     assert.equal(result.compaction.details.isSplitTurn, true);
     assert.deepEqual(result.compaction.details.sourceEntryIds, ["u1"]);
     assert.equal(result.compaction.details.window, undefined);
-    assert.equal(notifications.length, 1);
-    assert.match(notifications[0], /回退到更早的安全边界/);
+    assert.equal(notifications.length, 0);
     assert.match(result.compaction.summary, /\"compactor\":\"pi-compact\"/);
   } finally {
     rmSync(harness.cwd, { recursive: true, force: true });

@@ -173,7 +173,7 @@ test("摘要搜索返回可回查来源并受输出预算限制", async () => wi
 
 test("损坏摘要日志只接受可信前缀并拒绝追加", async () => withTemp(async (cwd) => {
   const event = appendSessionSummary({ cwd, sessionId: "session-a", compactionEntryId: "cp1", sourceHash: "h", records: [record("u1", "fact", 0)] });
-  const path = join(cwd, ".pi", "pi-compact", "sessions");
+  const path = dirname(sessionSummaryLogPath(cwd, "session-a"));
   const { readdirSync, appendFileSync } = await import("node:fs");
   const log = join(path, readdirSync(path)[0]);
   appendFileSync(log, `${JSON.stringify({ ...event, hash: "tampered" })}\n`);

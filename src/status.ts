@@ -23,7 +23,7 @@ export const registerStatus = (pi: ExtensionAPI): void => {
   pi.registerCommand("pi-compact-status", {
     description: "显示 pi-compact 运行时、日志和缓存统计（只读）",
     handler: async (_args: string, ctx: any) => {
-      const config = loadConfig(ctx.cwd);
+      const config = loadConfig(ctx.cwd, ctx, pi);
       const sessionId = (() => {
         try {
           const id = ctx.sessionManager?.getSessionId?.();
@@ -43,17 +43,17 @@ export const registerStatus = (pi: ExtensionAPI): void => {
         .filter((entry: any) => entry.type === "compaction" && entry.details?.compactor === "pi-compact")
         .map((entry: any) => entry.id)
         .filter((id: unknown): id is string => typeof id === "string");
-      const summaryPath = sessionId ? sessionSummaryLogPath(ctx.cwd, sessionId) : undefined;
-      const summaryEvents = sessionId ? readSessionSummaryEvents(ctx.cwd, sessionId) : [];
+      const summaryPath = config.memory.enabled && sessionId ? sessionSummaryLogPath(ctx.cwd, sessionId) : undefined;
+      const summaryEvents = config.memory.enabled && sessionId ? readSessionSummaryEvents(ctx.cwd, sessionId) : [];
       const summaryById = new Map(summaryEvents.map((event) => [event.compactionEntryId, event]));
       const currentSummary = [...compactionIds].reverse().map((id) => summaryById.get(id)).find((event) => event !== undefined);
 
       const memoryPath = memoryLogPath(ctx.cwd);
       const windowPath = windowLogPath(ctx.cwd);
-      const memoryEvents = readMemoryEvents(ctx.cwd);
-      const windowEvents = readWindowEvents(ctx.cwd);
-      const memoryRows = readJsonl(memoryPath).length;
-      const windowRows = readJsonl(windowPath).length;
+      const memoryEvents = config.memory.enabled ? readMemoryEvents(ctx.cwd) : [];
+      const windowEvents = config.memory.enabled ? readWindowEvents(ctx.cwd) : [];
+      const memoryRows = config.memory.enabled ? readJsonl(memoryPath).length : 0;
+      const windowRows = config.memory.enabled ? readJsonl(windowPath).length : 0;
 
       const rows = sessionId ? providerStats(ctx.cwd, sessionId) : [];
       const providerLines = rows.map(({ provider, model, windowId, window, total, first, second, steady }) => [
@@ -64,9 +64,9 @@ export const registerStatus = (pi: ExtensionAPI): void => {
       const { read, recall } = runtimeStats;
       const text = [
         "pi-compact status",
-        `enabled=${config.enabled} memory=${config.memory.enabled} summary=${config.sessionSummary.enabled} debug=${config.debug}`,
-        `memory: events=${memoryEvents.length}/${memoryRows} bytes=${formatBytes(fileSize(memoryPath))}`,
-        `windows: events=${windowEvents.length}/${windowRows} bytes=${formatBytes(fileSize(windowPath))}`,
+        `enabled=${config.enabled} memory=${config.memory.enabled} mode=${config.memory.mode} summary=${config.sessionSummary.enabled} debug=${config.debug}`,
+        `memory: events=${memoryEvents.length}/${memoryRows} bytes=${formatBytes(config.memory.enabled ? fileSize(memoryPath) : 0)}`,
+        `windows: events=${windowEvents.length}/${windowRows} bytes=${formatBytes(config.memory.enabled ? fileSize(windowPath) : 0)}`,
         `summary: session=${sessionId ? "yes" : "none"} events=${summaryEvents.length} evidence=${currentSummary?.evidence.length ?? 0} bytes=${formatBytes(summaryPath ? fileSize(summaryPath) : 0)}`,
         `injection(process): hits=${runtimeStats.injection.hits} misses=${runtimeStats.injection.misses} lastChars=${runtimeStats.injection.lastChars} lastTokens=${runtimeStats.injection.lastTokens} lastAt=${runtimeStats.injection.lastAt ?? "never"}`,
         `read(process): hits=${read.hits} misses=${read.misses} rejected=${read.rejected} evictions=${read.evictions} incremental=${read.incremental}`,

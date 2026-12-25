@@ -218,6 +218,31 @@ test("按读取序号或精确路径选版本，末行不指最新，短旧版�
   assert.equal(newest()[0].excerpt, undefined);
 });
 
+test("局部窗口优先恢复同处一段的标识符；按需补齐前后发言，不跨用户请求", () => {
+  const text = "readOrder()\n" + "noise\n".repeat(800) + "TS4321 at readOrder()\n" + "done\n".repeat(900);
+  const { restore, branch } = archive([message("goal", "排查编译失败"), ...archived("errors.log", text, "result"),
+    message("explain", "定位到返回类型不匹配。", "assistant"), message("other", "另一项工作")]);
+  const expand = restore("回查 readOrder 的 TS4321 前后发生了什么");
+  const items = expand();
+  assert.match(items[0].excerpt, /TS4321 at readOrder/);
+  assert.deepEqual(items.slice(1).map((item: any) => [item.entryId, item.position]), [["goal", "before"], ["explain", "after"]]);
+  branch.push({ type: "context_edit", targetId: "result", replacement: null });
+  assert.ok(expand().every((item: any) => item.excerpt === undefined));
+});
+
+test("默认只取同区间最新读取，成功改写后不再展开旧正文，仍能明确追溯原始版本", () => {
+  const path = "src/module.ts";
+  const { restore, branch, query } = archive([...archived(path, "old", "old"), ...archived(path, "new", "new")]);
+  const get = restore("检查 src/module.ts");
+  assert.deepEqual(get().map((item: any) => item.excerpt), ["new"]);
+  branch.push({ type: "message", id: "write", message: { role: "assistant", content: [
+    { type: "toolCall", name: "write", id: "write-id", arguments: { path } },
+  ] } }, { type: "message", id: "done", message: { role: "toolResult", toolName: "write", toolCallId: "write-id", isError: false } });
+  assert.equal(get()[0].excerpt, undefined);
+  assert.equal(query("最新的 src/module.ts"), undefined);
+  assert.equal(restore("src/module.ts 原始版本")()[0].excerpt, "old");
+});
+
 test("自动恢复不展开敏感路径、隐私标记、思考、图片或内部详情", () => {
   const head = [...archived("config/.env", "不应出现", "a"), ...archived("notes.txt", "密码示例", "b"),
     ...archived("safe.txt", "可见文本", "c")];

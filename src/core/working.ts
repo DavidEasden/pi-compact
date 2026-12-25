@@ -5,7 +5,8 @@ export const MEMORY_HINT_TYPE = "pi-compact-memory-hint";
 const PRIORITY_RANK: Record<MemoryPriority, number> = { high: 0, normal: 1, low: 2 };
 
 const byWorkingOrder = (left: MemoryRecord, right: MemoryRecord): number => (
-  PRIORITY_RANK[left.priority] - PRIORITY_RANK[right.priority]
+  Number(left.scope === "global") - Number(right.scope === "global")
+  || PRIORITY_RANK[left.priority] - PRIORITY_RANK[right.priority]
   || left.createdAt.localeCompare(right.createdAt)
   || left.id.localeCompare(right.id)
 );
@@ -17,7 +18,7 @@ const clipLine = (line: string, maxChars: number): string => {
 
 const formatRecord = (record: MemoryRecord, maxContent: number): string => {
   const content = clipLine(record.content.replace(/\s+/g, " ").trim(), maxContent);
-  return `- [${record.id}] ${record.kind} prio=${record.priority} ${content}`;
+  return `- [${record.id}] ${record.scope === "global" ? "[全局] " : ""}${record.kind} prio=${record.priority} ${content}`;
 };
 
 export interface WorkingHint {

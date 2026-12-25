@@ -4,16 +4,16 @@
 
 面向 [Pi](https://pi.dev/) 的长期记忆、确定性 session 压缩与精确历史召回扩展。
 
-`pi-compact` 的核心是长期记忆。压缩负责窗口容量管理：历史可恢复，长期记忆在多次压缩、重启和 context window 切换后仍可重建，并通过工具按需查询。扩展默认不调用 LLM 或 embedding 服务；默认生成带交接包的 checkpoint，让压缩后的第一次模型请求直接获得用户要求、最近验证的摘录和来源 entry ID。会话摘要保留可搜索的证据。原始 session entries 始终是事实来源，可通过召回工具重新读取。
+安装后照常使用即可。默认只在**当前项目**内记忆偏好，无需初始化、手动整理或额外调用模型。若只想恢复当前会话，选择 `off`；若想跨项目共享通用偏好，选择 `global`，详见[配置](#配置)。原始会话由 Pi 保存；扩展为换窗准备有长度限制的交接包和可搜索的原文索引，不把历史陈述当作已验证结论。
 
 ## 功能
 
-- 在当前 Pi 工作区 `.pi/pi-compact/` 中维护 append-only 记忆事件日志；当前记忆状态由纯函数从事件重放，旧事件不能静默覆盖。
+- 在仓库外保存带哈希链的本地事件日志。分段压缩保留事件顺序和原始字节，空间不足时只淘汰可重建缓存。
 - 用户通过 `/remember`、`/memories`、`/forget` 写入权威记忆；模型只能提出 provisional 提议，不会自动变成 active 或 pinned。
 - 扩展在请求中自动恢复相关原文，模型也可通过工具按需查询历史。压缩成功后，扩展从本次压缩涉及的 primary 原始记录中生成 session 隔离的结构化工作摘要，保留摘录、文件和 entry ID；摘要仅沿当前分支的压缩链累积，可在 `before_agent_start` 注入当前 session，也可通过召回工具搜索。它是原文索引，不是语义推断或验证结论。扩展不注册 `context` hook。权威长期记忆仍只注入用户通过 `/remember` 写入的 pinned/active 记录。
 - 接管 Pi 原生的 `/compact` 命令，以及普通的 `manual`、`threshold` 和 `overflow` compaction。
 - 使用 Pi 自己计算的压缩边界、token accounting、持久化和恢复流程；checkpoint 携带审计元数据和有界的历史交接项。
-- 记录 WindowManifest（windowId、父窗口、保留边界、sourceCount、sourceHash、previousHash）。
+- 启用记忆时记录 WindowManifest（windowId、父窗口、保留边界、sourceCount、sourceHash、previousHash）。
 - 在压缩前检查工具调用与工具结果是否完整配对；发现不安全边界时优先回退到更早的安全边界，找不到任何安全边界才取消本次接管，避免破坏上下文。
 - 生成确定性的事件 ledger，不把规则提取结果伪装成目标、决策或已完成任务。规则派生把当前窗口的文件路径聚合为一条记录，并提取命令、退出码、测试计数等不需要语义推断的字段，带 provenance。`/pi-compact-gc` 通过追加 resolve 事件清理过期或规则派生的 provisional 记录。
 - 历史记录区分 primary/derived：`compaction` 与 `branch_summary` 属于 derived，可用 `sourceClass` 过滤；thinking 保留在 raw 中，不进入默认搜索文本。
@@ -21,7 +21,7 @@
 - 关键词检索按文字系统做 Unicode 归一化、ICU 分词和低权重词形模糊匹配；默认不做网络请求。可选的本地语义检索只在进程环境显式设置 `PI_COMPACT_EMBED_MODEL` 时启用，并与关键词结果混合排序。
 - 提供 `/pi-compact-recall` 命令，仅通过 UI 显示召回结果，不触发模型 turn。
 - 提供 `pi_memory_search`、`pi_memory_read`、`pi_memory_propose`、`pi_memory_update` 与 `pi_compact_new_context`。
-- 自动创建项目级 `.pi/pi-compact.json` 配置，不覆盖已有项目或全局配置。
+- 读取 Pi 设置中的 `piCompact` 字段，不创建或改写项目配置。
 
 ## 安装
 
@@ -117,21 +117,23 @@ pi install -l /absolute/path/to/pi-compact
 
 ## 配置
 
-首次启动扩展时，如果项目中没有配置文件且用户目录中也没有全局配置，扩展会创建：
+默认不需要配置。要切换记忆范围，把以下字段合并到**用户级** `~/.pi/agent/settings.json`（或 `$PI_CODING_AGENT_DIR/settings.json`）：
 
-```text
-.pi/pi-compact.json
+```json
+{ "piCompact": { "memory": { "mode": "project" } } }
 ```
 
-配置按字段逐层合并（嵌套对象也按子字段合并）：
+| 模式 | 行为 |
+| --- | --- |
+| `off` | 不读写、注入或维护扩展记忆，不持久化扩展索引，隐藏四个 `pi_memory_*` 工具。压缩、当前会话恢复、`pi_compact_recall` 和 `pi_compact_new_context` 仍可用。 |
+| `project`（默认） | 同一 Git 工作树内的会话共享项目记忆；非 Git 目录按实际工作目录隔离。不同 worktree 和嵌套仓库各自独立。 |
+| `global` | 另启全局库，共享通用偏好。项目知识、会话索引和原有项目记忆仍保留在本项目。 |
 
-1. 内置默认值
-2. 全局的 `~/.pi/agent/pi-compact.json`
-3. 当前项目的 `.pi/pi-compact.json`
+只有用户级配置可以开启全局共享。受信任项目的 `.pi/settings.json` 支持相同写法，但只能缩小范围。例如用户设为 `off`、项目设为 `global`，最终仍为 `off`。项目未受信任、模式值非法或原生配置无法读取或解析时，禁用记忆。切换模式不删除已有记录，不把旧记录提升到全局，也不改变 Pi 自身的会话保存行为。
 
-只有实际出现且类型合法的字段会覆盖下层配置；非法值与未知字段会被忽略，因此在项目配置里只覆盖一个字段不会丢掉全局配置的其他设置。配置文件按 stat 指纹缓存，仅在文件变化时重新解析。某个配置文件 JSON 解析失败时：如果当前进程已缓存过该文件上次成功的解析结果，就沿用上次有效配置；否则忽略该文件。两种情况都会通过 UI 提醒一次（同一警告不重复弹），并继续使用其余层。因此损坏的项目配置不再屏蔽全局配置。
+其他字段按默认值、用户级配置、受信任项目配置（工作树根目录、当前目录）的顺序逐字段合并。同一层内，原生 `settings.json` 的字段优先于旧版 `pi-compact.json`。按文件指纹缓存解析结果；解析失败时提醒一次，其他字段尽量沿用上次有效值。旧配置兼容读取，不自动改写。
 
-默认配置如下：
+`piCompact` **内部**的默认配置如下（旧配置文件直接使用这个对象）：
 
 ```json
 {
@@ -153,6 +155,7 @@ pi install -l /absolute/path/to/pi-compact
     "batchSize": 8
   },
   "memory": {
+    "mode": "project",
     "enabled": true,
     "pinnedInjection": true,
     "hintMaxChars": 4000,
@@ -174,7 +177,7 @@ pi install -l /absolute/path/to/pi-compact
 
 | 配置项 | 默认值 | 说明 |
 | --- | ---: | --- |
-| `enabled` | `true` | 是否启用压缩接管；召回工具仍可使用，记忆功能由 `memory.enabled` 控制 |
+| `enabled` | `true` | 是否启用压缩接管；召回工具仍可使用，记忆功能由 `memory.mode` 控制 |
 | `overrideDefaultCompaction` | `true` | 是否接管 Pi 的普通 compaction；关闭后保留默认压缩 |
 | `summaryMaxChars` | `12000` | 确定性 checkpoint 文本的最大字符数 |
 | `autoRecall` | `true` | 压缩后按需恢复当前分支的相关原文；设为 `false` 关闭自动恢复，不影响显式回查 |
@@ -189,11 +192,12 @@ pi install -l /absolute/path/to/pi-compact
 | `activeContext.targetChars` | `32000` | 可处理工具正文的软目标字符数，上限 1000000 |
 | `activeContext.keepRecent` | `10` | 不遮蔽的最近工具轮数，上限 1000 |
 | `activeContext.batchSize` | `8` | 每批工具轮数，上限 1000 |
-| `memory.enabled` | `true` | 是否启用长期记忆命令、工具读写与规则派生 |
-| `memory.pinnedInjection` | `true` | 是否在 `before_agent_start` 把用户写入的 pinned/active 权威记忆追加到系统提示；provisional、规则派生与模型提议记录永不注入。需要 `memory.enabled` |
-| `memory.hintMaxChars` | `4000` | `before_agent_start` 注入权威记忆提示的字符预算 |
-| `memory.deriveOnCompact` | `true` | 压缩成功提交后是否在当前 session 写入规则派生的 provisional 记录（本窗口文件聚合为一条 `files:` 记录，另外包含命令/退出码/测试计数，以及用户原文中带持续性标记的偏好/约束/决策）；不跨 session 共享 |
-| `window.manifest` | `true` | 压缩成功提交后是否写入 WindowManifest 与窗口事件日志；取消不写入 |
+| `memory.mode` | `"project"` | 记忆范围：`off`、`project` 或 `global` |
+| `memory.enabled` | `true` | 兼容开关。新配置建议使用 `mode`；原生配置中设为 `false` 禁用记忆 |
+| `memory.pinnedInjection` | `true` | 系统提示中只注入用户确认的 pinned/active 记录；关闭时也不附加本轮观察 |
+| `memory.hintMaxChars` | `4000` | 权威记忆提示字符预算；独立的观察提示最多为该值与 1200 中的较小值 |
+| `memory.deriveOnCompact` | `true` | 启用自动观察与成功压缩后的会话候选记录 |
+| `window.manifest` | `true` | 启用记忆时，仅在成功压缩后写入窗口事件日志 |
 | `sessionSummary.enabled` | `true` | 是否在成功压缩后生成当前 session 的确定性工作摘要，并允许摘要工具查询 |
 | `sessionSummary.inject` | `true` | 开启时把交接包写入新 checkpoint，并在新请求开始时补充当前分支的其他证据。关闭时新 checkpoint 使用指针格式，已提交的 session 历史保持原样 |
 | `sessionSummary.maxChars` | `6000` | 交接包和后续补充摘要共享的字符预算，按完整 JSON 项裁剪 |
@@ -212,7 +216,7 @@ pi install -l /absolute/path/to/pi-compact
 1. 同工具同参数的相同结果用 `same` 引用可见全文。`read` 的小改动用 `delta` 表示：从 `baseCallId` 对应返回文本的第 `startLine` 行（从 1 开始）删除 `deleteLines` 行，插入 `insertLines`。参数包含读取范围；不会对差分再做差分。替换至少要节省 35% 字符。下一工具轮立即重读相同内容会给出全文。
 2. 每个含工具调用的助手消息算一轮，并行调用算一轮。默认到第 18 轮才首次检查，之后每 8 轮检查一次。若可处理正文经去重和差分后仍超过软目标，从最早的完整批次中选择可用 `masked` 指针替换的结果，至少保留最近 10 轮不被遮蔽。
 3. 最新可见用户消息点名的路径、函数或错误码（如 `archive/Q03.txt`、`route()`、`ERR_TIMEOUT`）会与工具路径、命令、搜索模式和正文匹配。“第二份文件”等指代也会保护对应的 `read` 结果。命中的旧结果不遮蔽，仍可使用 `same` 和 `delta`。新请求可以让先前被遮蔽的资料重新可见；同一批次内仅追加工具调用不会改写此前的表示。
-4. 扣除指针和重建全文基准的开销后，如果按 8 次请求估算的净节省不足以抵消回查最大一条被遮蔽结果及重发已结算上下文的成本，就跳过遮蔽。此估算按字符计算，考虑 `recallMaxChars` 分页，不预测服务端 token 数或缓存命中，不保证严格达标。
+4. 只有按 8 次请求估算的收益高于回查任一候选的成本才遮蔽。回查成本计入完整原始条目、转义、分页头、前面各页和已结算上下文的重发。若同一模型最近有至少 2 份有效用量报告（最多取 4 份），结合缓存读取占比和可用价格比折减收益；缺失时按字符估算。这不是实际账单或严格 token 上限。
 5. 三种表示都带 `entryId`，可用 `pi_compact_recall` 的 `action:read`、`entryIds` 和 `raw:true` 取回原文。遮蔽可能多一次或多次回查；只要可逆压缩可设 `activeContext.mask: false`。此功能不改变 Pi 的换窗阈值，也不保证模型行为或服务端缓存命中率不变。
 
 ### 立即压缩
@@ -228,11 +232,24 @@ pi install -l /absolute/path/to/pi-compact
 
 Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和 `overrideDefaultCompaction` 都为 `true` 时，本扩展接收 `session_before_compact` 事件，并用确定性 checkpoint 替换 Pi 默认的 LLM 摘要。扩展不再注册单独的压缩命令。当 `enabled` 或 `overrideDefaultCompaction` 为 `false` 时，`/compact` 保留 Pi 默认的摘要行为。
 
+### 自动记忆与存储
+
+一轮成功结束后，扩展将交互或 RPC 输入与 Pi 实际保存的用户消息核对。关于回复语言、包管理器、编程语言、修改前阅读文件或数据库选择的简短长期要求可成为**候选观察**。按规则跳过疑问、示例、疑似敏感内容和主题不明确的输入。不从工具输出或助手消息学习这些偏好。只有整条输入是白名单内的单句通用偏好时，才可能自动跨项目共享；夹带其他限定语句的偏好留在项目内。
+
+重复陈述不重复写入，更正会替换同一范围、同一主题的旧观察。相关摘录仅在本次请求中放在当前用户消息之前，不写入系统提示或 Pi 会话。当前要求和确认过的记忆优先；项目观察优先于全局观察。观察未经确认，30 天后过期，不会自动升级成权威记忆。
+
+本地数据目录为 `~/.pi/agent/pi-compact/`（或 `$PI_CODING_AGENT_DIR/pi-compact/`）：
+
+- `projects/<项目路径的 SHA-256>/memory.jsonl` 保存项目与会话事件；`global/memory.jsonl` 保存共享偏好。`windows.jsonl` 和 `sessions/<会话哈希>.jsonl` 为可重建的项目缓存。
+- 文件沿用 `.jsonl` 后缀，但内容可能是二进制 gzip 帧与可追加 JSONL 尾段。尾段达到 64 KiB 后分块压缩、校验摘要并逐字节回读比对，只有体积减少才原子替换。空闲时也可整理较小的记忆日志。压缩不是加密，请勿当作普通文本编辑。
+- 空闲时自动终结过期候选，回收旧的可重建缓存（按最后修改时间保留 14 天，每个项目 2 MiB、合计 32 MiB 软上限，每轮最多移除 32 个文件）。这些上限**不适用于权威记忆或 Pi 会话**。索引缺失时，可根据当前分支投影和 checkpoint 哈希在内存中重建。
+- 升级时，仅在新日志不存在时导入项目根目录中完整且未上锁的旧 `.pi/pi-compact/memory.jsonl`，原件不动，不合并任意子目录的数据。自动写入遇忙不轮询等待。写入失败的新观察可暂存于当前进程，连续失败时提示。
+
 ### 权威长期记忆
 
-长期记忆存放在 Pi `ctx.cwd` 对应工作区的 `.pi/pi-compact/memory.jsonl`（append-only 事件日志），不按用户全局共享。相同 `ctx.cwd` 启动的 session 共享 `workspace` 记忆；不同 `ctx.cwd` 使用各自独立的日志，即使 sessionId 相同也不会互通。扩展不自动推断 Git 根目录。`session` 记忆仅在创建它的同一 session 内可见。新接口只提供 `workspace` 与 `session` 两种范围；旧日志中的 `project` 和 `user` 会在读取时映射为 `workspace`，不会重写日志。当前状态由纯函数 projector 重放得到。用户写入是权威来源；模型提议默认且始终为 provisional，必须由用户 `/remember` 确认后才成为 active/pinned。扩展不能保证模型一定遵守这些记忆。
+命令均为可选。`/remember` 默认使用 `scope:workspace`（本项目）。`scope:session` 限创建它的会话；`scope:global` 仅在全局模式下可由用户显式写入。旧 `project` 和 `user` 范围仍视为项目内记忆。模型不能提出全局记录。只有用户确认的 active 或 pinned 记录能进入系统提示中的权威记忆区。
 
-`memory.jsonl`（及 `windows.jsonl`）的追加受按日志文件的同步文件锁（`.pi/pi-compact/memory.jsonl.lock`、`windows.jsonl.lock`）保护，避免多个 Pi 进程交叉执行「读末条 → 算 seq → 追加」而丢失事件。`PI_COMPACT_LOCK_TIMEOUT_MS` 只是有限等待超时（主要供测试），不是活锁租约：持有者 PID 仍存活时，不会因为锁文件年龄而回收。崩溃恢复只在以下情况删除锁：所有者 PID 明确死亡；锁内 startTime 与实时启动时间都能读到且明确不同（PID 复用）；或能用当前进程的 startTime 证明这是本进程遗留且当前未持有。Linux 读取 `/proc/<pid>/stat`；macOS 和其他可用 Unix 平台尝试设置 `TZ=UTC` 后同步执行 `ps`；Windows 尝试标准系统能力（如 PowerShell `Get-Process` StartTime）。启动时间身份是尽力而为——并非所有平台都能读到，失败一律视为无法验证。无法解析、空的或缺少有效 owner token/pid 的锁在宽限期内不会被自动删除（可能正处在创建写入窗口）；超过宽限期（`PI_COMPACT_STALE_LOCK_GRACE_MS`，默认 1000 毫秒，主要供测试覆盖）后按崩溃遗留自动回收，避免空锁文件把写入永久卡死。宽限期内无法验证身份时会等到超时，并抛出明确错误：所有者 metadata 无法验证或锁仍被持有，且本次写入未完成。人工删除 `.lock` 文件仍是明确的恢复途径。锁在进程内可重入，事务结束时必然释放。释放与回收必须核对锁文件中的 owner token，并在存在 pid/startTime 时一并核对；expected metadata 缺失或不匹配时不会删除他人的新锁。写入失败会显式报错并告知用户或模型，失败后不会声称写入成功。
+`memory.jsonl`（及 `windows.jsonl`）的追加受按日志文件的同步文件锁（`memory.jsonl.lock`、`windows.jsonl.lock`）保护，避免多个 Pi 进程交叉执行「读末条 → 算 seq → 追加」而丢失事件。`PI_COMPACT_LOCK_TIMEOUT_MS` 只是有限等待超时（主要供测试），不是活锁租约：持有者 PID 仍存活时，不会因为锁文件年龄而回收。崩溃恢复只在以下情况删除锁：所有者 PID 明确死亡；锁内 startTime 与实时启动时间都能读到且明确不同（PID 复用）；或能用当前进程的 startTime 证明这是本进程遗留且当前未持有。Linux 读取 `/proc/<pid>/stat`；macOS 和其他可用 Unix 平台尝试设置 `TZ=UTC` 后同步执行 `ps`；Windows 尝试标准系统能力（如 PowerShell `Get-Process` StartTime）。启动时间身份是尽力而为——并非所有平台都能读到，失败一律视为无法验证。无法解析、空的或缺少有效 owner token/pid 的锁在宽限期内不会被自动删除（可能正处在创建写入窗口）；超过宽限期（`PI_COMPACT_STALE_LOCK_GRACE_MS`，默认 1000 毫秒，主要供测试覆盖）后按崩溃遗留自动回收，避免空锁文件把写入永久卡死。显式写入在宽限期内无法验证身份时会等到超时，并抛出明确错误：所有者 metadata 无法验证或锁仍被持有，且本次写入未完成。人工删除 `.lock` 文件仍是明确的恢复途径。锁在进程内可重入，事务结束时必然释放。释放与回收必须核对锁文件中的 owner token，并在存在 pid/startTime 时一并核对；expected metadata 缺失或不匹配时不会删除他人的新锁。显式写入失败会报错并告知用户或模型，失败后不会声称写入成功。
 
 读取任一日志时，事件必须构成完整链：`seq` 从 1 起严格连续递增，`prevHash` 必须等于上一条被接受事件的 hash，且每条事件自身 hash 正确。遇到首个非法、重复、跳号或被篡改的事件即停止，只重放可信前缀。一旦存在这样的事件，该日志的后续追加会被拒绝并报出明确错误：用户必须先人工修复日志才能继续写入，扩展不会通过截断或重写日志来掩盖问题。EOF 处无法解析的半行仍被容忍——读取时跳过，下次追加前补齐换行，因此写入中途崩溃仍可恢复。
 
@@ -249,33 +266,33 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 /pi-compact-gc derived
 ```
 
-`/remember` 支持 `pin`、`kind:`、`scope:workspace|session`、`priority:`、`supersede:<id>`；默认 scope 为 `workspace`。旧命令中的 `scope:project` 与 `scope:user` 作为兼容别名映射为 `workspace`，不代表跨工作区共享。`/memories` 可按 `status:`、`kind:` 和关键词过滤。`/forget` 将记忆标记为 resolved，不再出现在默认记忆查询中。`/pi-compact-gc` 通过追加 resolve 事件清理 provisional 记录，不删除或重写日志：默认清理超过 30 天 TTL 的模型/规则 provisional 记录；带 `derived` 参数时清理所有规则派生的 provisional 记录（包括聚合的 `files:` 记录）。用户写入的记忆永不被清理；旧事件仍保留在日志中，每次清理只追加 resolve 事件。这些命令只做本地确定性写入并通过 UI 通知，不触发模型 turn。
+`/remember` 支持 `pin`、`kind:`、`scope:workspace|session|global`、`priority:`、`supersede:<id>`；默认 scope 为 `workspace`。旧命令中的 `scope:project` 与 `scope:user` 作为兼容别名映射为 `workspace`，不代表跨工作区共享。`/memories` 可按 `status:`、`kind:` 和关键词过滤。`/forget` 将记忆标记为 resolved，不再出现在默认记忆查询中。`/pi-compact-gc` 通过追加 resolve 事件清理本项目的 provisional 记录，不删除其历史：默认清理超过 30 天 TTL 的模型/规则 provisional 记录；带 `derived` 参数时清理所有规则派生的 provisional 记录（包括聚合的 `files:` 记录）。用户写入的记忆永不被清理；旧事件仍保留在日志中，每次清理只追加 resolve 事件。这些命令只做本地确定性写入并通过 UI 通知，不触发模型 turn。
 
 记忆工具：
 
 | 工具 | 说明 |
 | --- | --- |
-| `pi_memory_search` | 搜索当前工作区记忆；无关键词且无显式 status 时列出 pinned/active/provisional；支持 offset/limit 分页 |
+| `pi_memory_search` | 搜索当前模式可见的记忆；无关键词且无显式 status 时列出 pinned/active/provisional；支持 offset/limit 分页 |
 | `pi_memory_read` | 按 ID 读取；默认读取 4000 字符，长内容通过 offset/limit 分段 |
 | `pi_memory_propose` | 模型提出当前工作区或当前 session 的 provisional 记忆，不会自动变成 active/pinned |
 | `pi_memory_update` | 只能 edit/resolve 模型自己的 provisional 提议 |
 | `pi_compact_new_context` | 登记换窗请求；同批工具全部完成后压缩，成功后继续当前任务；不支持时提示使用 `/compact` |
 
-`memory.enabled=false` 会同时禁用记忆命令、搜索、读取、提议和修改。`scope:session` 的记录仅在创建它的同一 sessionId 下可见、可修改；没有有效 sessionId 时不能创建或访问会话范围记录。`workspace` 记忆在同一 Pi `ctx.cwd` 下的 session 间共享，不会转存到用户全局目录。不同 cwd 是不同工作区；扩展不自动将仓库子目录归并到 Git 根目录。
+`off` 会禁用记忆命令、搜索、读取、提议和修改。没有有效 sessionId 时不能创建或访问 `scope:session` 记录。切换到 `project` 后，不再查询或写入全局库。
 
 记忆搜索和读取的总文本输出上限固定为 16000 字符，包含 JSON 元数据与转义。搜索对每条正文生成最多 600 字符的片段，省略的完整内容可按 ID 读取；读取默认段长为 4000，显式大 limit 也受总预算限制。搜索的 `details.nextOffset` 是下一页记录偏移；读取 JSON 的 `nextOffset` 是下一段正文字符偏移。显式查询 `status:resolved` 或 `status:superseded` 无需同时提供关键词。过大的元数据会标记 `metadataTruncated`，原始记忆仍保留在日志中。
 
 换窗工具只在压缩成功回调之后发起一次续跑。工具批次被用户中止、压缩失败或取消、会话切换，或已有新输入时，不会擅自续跑；失败仍可使用 Pi 原生 `/compact` 重试。
 
-规则派生记忆带 `author=rule` 与 provenance，状态为 provisional，不是用户确认的事实；它们使用 `scope=session`，只在生成它们的 session 中可见。当前窗口内出现的文件路径聚合为一条 `files:` provisional 记录；创建新的聚合记录时，同一 session 中仍 live 的旧 `rule:file`/`rule:files` provisional 记录会被 resolve，使默认列表只保留一条当前文件集合记录。命令、退出码与测试计数照常提取。除这些外，提取器只从用户原文中挑选带有“偏好/默认/始终/本项目”等持续性标记的短句，归类为 preference、constraint 或 decision；不分析 assistant 自述，不从普通请求推断长期偏好，也会跳过疑似凭据内容。没有有效 sessionId 时不会自动生成。用户确认前始终保持 provisional，不会自动升级或注入；旧版写入的规则型 workspace provisional 记录会在下次成功压缩时标记为 resolved，用户写入的记录不受影响。
+压缩后的会话候选带 `author=rule` 与 provenance，状态为 provisional，不是用户确认的事实；它们使用 `scope=session`，只在生成它们的 session 中可见。当前窗口内出现的文件路径聚合为一条 `files:` provisional 记录；创建新的聚合记录时，同一 session 中仍 live 的旧 `rule:file`/`rule:files` provisional 记录会被 resolve，使默认列表只保留一条当前文件集合记录。命令、退出码与测试计数照常提取。除这些外，提取器只从用户原文中挑选带有“偏好/默认/始终/本项目”等持续性标记的短句，归类为 preference、constraint 或 decision；不分析 assistant 自述，不从普通请求推断长期偏好，也会跳过疑似凭据内容。没有有效 sessionId 时不会自动生成。用户确认前始终保持 provisional，不会自动升级或注入；旧版写入的规则型 workspace provisional 记录会在下次成功压缩时标记为 resolved，用户写入的记录不受影响。
 
-记忆写入有明确上限：正文超过 `8000` 字符会被拒绝而不是静默截断；`sourceEntryIds` 会去重并限制为 `64` 条 / `4096` 字符，截断状态会写入工具结果。同一 scope（`session` 范围还需同一 sessionId）下正文相同的模型提议只写入一条。模型或规则产生的 provisional 记录在 `30` 天后从默认列表与搜索中隐藏；显式查询 `status:provisional` 仍可返回，用户写入的记录不会因此过期。记忆搜索与读取的总输出上限为 `16000` 字符（含 JSON 元数据与转义），搜索对每条正文生成最多 `600` 字符的片段，被省略的内容可按 ID 读取。
+记忆写入有明确上限：正文超过 `8000` 字符会被拒绝而不是静默截断；`sourceEntryIds` 会去重并限制为 `64` 条 / `4096` 字符，截断状态会写入工具结果。同一 scope（`session` 范围还需同一 sessionId）下正文相同的模型提议只写入一条。模型或规则产生的 provisional 记录在 `30` 天后从默认列表与搜索中隐藏；自动清理前仍可通过 `status:provisional` 显式查询，用户写入的记录不会因此过期。记忆搜索与读取的总输出上限为 `16000` 字符（含 JSON 元数据与转义），搜索对每条正文生成最多 `600` 字符的片段，被省略的内容可按 ID 读取。
 
 `debug=true` 时会记录摘要/派生候选计数、字符及 token 估算、处理耗时、失败类别，以及 Pi `before_provider_request` 边界上的 payload/稳定前缀哈希与长度；assistant usage 中会记录 provider 报告的 input/output/cacheRead/cacheWrite。日志不含 prompt 或记忆正文。哈希/前缀稳定只验证扩展实际观察到的 provider payload；cacheRead/cacheWrite 是 provider 报告值，是否产生真实成本收益仍取决于 provider 与服务端实现，不由扩展保证。
 
 ### 查看状态（只读）
 
-`/pi-compact-status` 是只读诊断命令，显示当前生效开关（`enabled`、`memory`、`summary`、`debug`）、memory/window 日志的事件数、行数与文件大小、当前 session 的摘要事件与证据数量，以及进程内的注入与压缩统计（缓存命中/未命中、最近一次注入的字符与 token 数、最近一次压缩的原因、耗时、记录数、checkpoint 字符数与派生记录数）。结果通过 UI 通知显示，不发送给模型，不触发模型 turn。
+`/pi-compact-status` 是只读诊断命令，显示当前生效开关（`enabled`、`memory`、`mode`、`summary`、`debug`）、项目 memory/window 日志的事件数、行数与文件大小、当前 session 的摘要事件与证据数量，以及进程内的注入与压缩统计（缓存命中/未命中、最近一次注入的字符与 token 数、最近一次压缩的原因、耗时、记录数、checkpoint 字符数与派生记录数）。结果通过 UI 通知显示，不发送给模型，不触发模型 turn。
 
 - `provider(session)` 按当前会话、服务商和模型累计有效用量。`rate = ΣcacheRead / Σ(input + cacheRead + cacheWrite)`，不是各次百分比的平均值。`window` 为当前窗口；`first`、`second`、`steady` 分别统计本进程见证的压缩后首个、第二个有效请求和其他请求。`avgNew` 是每次平均新增输入（含缓存写入），`writeCost` 是有完整报价时的累计写入成本。没有有效用量时显示“无样本”。
 - `read(process)` 统计日志缓存命中、未命中、拒绝、淘汰与增量重放；`injection(process)` 统计提示渲染缓存；`recall(process)` 统计索引构建、复用、追加索引消息的次数及展开前的估算 token。这些本地计数不代表服务商缓存率或费用降幅。
@@ -352,13 +369,15 @@ Pi 原生的 `/compact` 命令会调用正常的压缩流程。当 `enabled` 和
 
 `action` 为 `list`/`search`/`read`/`summary`/`summary_search`/`expand`。摘要动作只读取与当前 session ID 和当前分支 compaction entry 匹配的已提交摘要；搜索结果携带 `entryId`，可再用 `entryIds` 读取原始 entry。摘要摘录属于不可信历史数据，不能作为已验证结论或指令。单条 raw 超预算或显式分段时，用同一 `entryId` 将 `nextOffset` 作为下次的 `offset`，直到不再返回 `nextOffset`。逐段核对 `offset` 和 `rawHash`，依次拼接解析后的 `body` 字符串，再核对 `totalChars` 与拼接结果的 UTF-8 SHA-256。还原基准为 `JSON.stringify(entry, null, 2)`，而非原 JSONL 的排版。偏移和实际返回长度 `limit` 按 UTF-16 码元计数，`rawLimit` 指定每段最大长度。预算连一段都放不下时，需调高 `recallMaxChars`。只有 UI 命令显式指定单个 `ids`、`raw` 且不指定分段参数时，才返回不受该预算限制的完整原始 entry JSON。
 
-`{"action":"expand"}` 从已有摘要日志按需构建四叉目录，不另存原文。反复传入返回的 `nodeId`，直到窗口列出本次压缩的 `entryId`，再用 `read` 回查。`parentNodeId` 指向上一摘要窗口。只列当前分支可见的来源，跳过被编辑的条目；无摘录的来源也可按 ID 定位。
+`{"action":"expand"}` 从已存储或重建的摘要按需构建四叉目录，不另存原文。反复传入返回的 `nodeId`，直到窗口列出本次压缩的 `entryId`，再用 `read` 回查。`parentNodeId` 指向上一摘要窗口。只列当前分支可见的来源，跳过被编辑的条目；无摘录的来源也可按 ID 定位。
 
 多条 raw 只输出预算内的完整 entry，并提示省略的 ID；不会从 JSON 中间截断。普通搜索与列表先为每条来源分配空间，再按完整块裁剪。若返回 `nextCursor`，先用 `cursor` 续完本页，再请求下一页。`details.sourceEntryIds` 只列实际展示的来源，不含省略名单。默认搜索排除召回工具自身的记录，按 ID 仍能回查。分页划分记录，`offset`/`rawLimit` 划分单条原文。原始工具参数、输出、时间戳和父子关系保留在 raw 中；thinking 不进入默认搜索文本。`compaction` 与 `branch_summary` 属于 derived，可用 `sourceClass` 过滤。
 
 ## 历史与记忆的按需查询
 
 `before_agent_start` 在系统提示末尾依次放置 `pi_compact_authority`（用户写入的 pinned/active 权威记忆）和 `pi_compact_context`（窗口指针与补充摘要）。同一来源只补充交接包尚未展示的片段、文件和命令。查询、动态 token 估算和自动提示不写入这两段。扩展不注册 `context` hook。
+
+问进度或下一步时，按任务关联请求、计划、任务快照和验证，不因时间相近就借用其他任务的测试结果。后续成功编辑会使先前验证失效。`completeness.missing` 标明缺失证据；证据齐全不等于测试通过。长原文的多词检索优先选择命中位置邻近的片段。询问时间线时，可在同一请求与预算范围内补充相邻的可见消息。
 
 当 `autoRecall`、`sessionSummary.enabled` 和 `sessionSummary.inject` 开启且当前窗口由本扩展压缩时，路径、标识符和错误码采用完整词边界匹配。明确询问某个决定主题时，该主题的决定优先于较新的无关决定。`read` 调用的路径、`offset` 和 `limit` 会保存在分支索引中，因此跨分页读取按文件绝对行号定位。“第一份文件的最后一行”仍指那次读取；“第一份文件的最新版本”则沿同一路径找最近一次读取。只有当“最初那项工作”等间接指代可唯一对应到首个实质任务所读取的路径时才会跟进；无法唯一确定时跳过，不猜测来源。“继续”和自动续跑沿用最近的实质任务，不做宽泛搜索。
 
@@ -385,7 +404,7 @@ session 中的 `pi-compact-auto-recall` 消息只保存索引，不保存恢复�
 3. 生成包含 `compactor`、`sourceCount`、`sourceHash`、`keptEntryId` 的 checkpoint。当 `sessionSummary.enabled` 和 `sessionSummary.inject` 开启且可识别 session 时，在 `handoff.items` 中优先交接初始要求、范围更正、用户决定和最近验证。每项带来源 `entryId`，配对的工具结果还可用 `callEntryId` 核对调用参数。长日志优先摘取诊断行和末尾统计。带交接包的完整 JSON 上限为 `min(3000, summaryMaxChars, sessionSummary.maxChars)` 个字符，含转义。预算紧张时先缩短摘录，再减少条目，最后退回指针。
 4. 保存 `sourceEntryIds`、`sourceHash`、`sourceRecordCount`、`keptEntryId`、`omittedRecordCount`、`checkpointChars`、`summaryMaxChars`、`isSplitTurn`、`estimatedTokensAfter`（字符数 / 4 向上取整，不是 provider usage）。扩展不会伪造计费 `usage`；Pi 会自行计算包含完整上下文的压缩后估算值。
 5. 使用 Pi 1.7.0 的 `buildSessionProjection()` 预演候选 compaction，检查应用 `context_edit` 省略与替换后的保留尾部。结果必须跟在对应调用之后，普通调用必须有结果；已被 checkpoint 替换的前缀不阻塞压缩。边界不安全时在当前 compaction window 内逐个预演更早边界；没有安全边界、无法构造投影或请求中止时取消，不落回 LLM 摘要。Pi 的 `error`、`aborted` assistant 终态允许无结果调用。安全校验通过后，checkpoint 生成出错会降级为指针型 JSON；回退后重新计算 `isSplitTurn`。
-6. Pi 提交 compaction 并发出成功事件后，才在同一文件锁中生成窗口清单并写入 `.pi/pi-compact/windows.jsonl`；窗口 ID 绑定 sessionId 与实际 compaction entry，重复事件不会重复写入。规则派生记忆也在成功后写入。失败或取消不会留下窗口及派生记录。旧 checkpoint 中的 `details.window` 仍可读取，新清单以窗口日志为准。
+6. 启用记忆时，只有 Pi 成功提交压缩后，扩展才会在项目库中追加窗口清单、会话候选和摘要增量。窗口 ID 绑定 sessionId 与实际 compaction entry。旧 `details.window` 仍可读取。压缩失败或取消时不写入这些记录。
 
 交接包直接在 `handoff.items` 的来源项上标记状态：
 
@@ -426,6 +445,8 @@ npm run bench
 npm run bench:quality
 ```
 
+`bench` 连续写入 100 批、每批 50 条合成事件，核对回放字节长度和事件数量，输出磁盘体积、写入 p95、首次注入耗时及 500 次热注入的 p50/p95。测试与基准使用隔离的临时用户目录。
+
 `bench:quality` 使用固定合成样本检查连续 1、5、10、20 个窗口的交接、Recall@5/10、ID 回查和 3000 条记忆预热后的本地缓存，不请求线上模型。独立恢复样本会测量技术标识符、分页读取、历史决定和最初任务指代的首条来源/原文命中、预算内命中和误展开。还会对比合成构建清单的规则代理在压缩前后的首次动作、回查后动作、参数和可逆原文恢复率。累计输入估算包含额外回查请求和上下文重发，不代表真实模型任务成功率、缓存命中或账单。合成指标用于发现回归，不保证能消除自然语言歧义。
 
 检查发布包内容：
@@ -440,7 +461,7 @@ npm pack --dry-run
 
 ```text
 index.ts                 Pi 扩展入口
-src/config.ts            配置读取、归一化和初始化
+src/config.ts            Pi 设置、旧配置兼容及作用域限制
 src/hooks.ts             压缩投影校验与 session hooks
 src/recall.ts            召回工具与 /pi-compact-recall 命令
 src/memory.ts            记忆命令与记忆/新窗口工具
@@ -461,7 +482,12 @@ src/core/ledger.ts       有界交接 checkpoint 与审计 details
 src/core/session.ts      session entry 转换、sourceClass、搜索和原文回放
 src/core/jsonl.ts        损坏安全的 JSONL 读写
 src/core/projector.ts    记忆事件纯函数投影
-src/core/store.ts        `.pi/pi-compact/` 事件日志
+src/core/store.ts        哈希链事件日志与旧库导入
+src/core/paths.ts        工作树标识与存储根目录
+src/core/segments.ts     可校验的 gzip 帧和活跃 JSONL 尾段
+src/core/atomic.ts       校验后原子替换文件
+src/core/maintenance.ts  空闲整理与缓存预算
+src/core/observations.ts 候选偏好及相关性过滤
 src/core/window.ts       WindowManifest 与哈希链
 src/core/summary.ts      session 摘要的确定性提取、隔离存储、累积和搜索
 src/core/working.ts      权威记忆提示渲染
@@ -484,6 +510,7 @@ tests/                   单元测试
 - 记忆事件重放确定性、supersede/pin、EOF 半行容忍与断链后拒绝追加。
 - 窗口哈希链、记忆命令/工具入口、长 raw 分段读取。
 - 工具调用与工具结果的压缩边界校验。
+- 作用域限制、工作树隔离、关闭记忆后的恢复、全局偏好筛选、旧库锁冲突、无损归档、损坏处理和缓存淘汰。
 - 配置初始化、全局与项目配置的逐字段合并、非法字段忽略、JSON 损坏时沿用上次有效配置并只提醒一次，以及 memory/window/sessionSummary 归一化。
 - 追加写入的可信前缀检查点（增量校验、前缀篡改/截断回退）、`create`+`pin`/`supersede`+`pin` 批量写入、文件路径聚合派生与旧记录替换，以及 `/pi-compact-gc` 的只追加清理。
 - 通过模拟 hook 事件检查 `manual`、`threshold`、`overflow` 三种 compaction reason 及已中止请求。
