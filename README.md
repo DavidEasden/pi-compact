@@ -25,7 +25,7 @@ Install once and continue working as usual. By default, pi-compact remembers use
 
 ## Installation
 
-The current source requires Pi `>=0.87.1`; development and integration tests pin `1.7.0`, which requires Node.js `>=22.19.0`. The instructions below assume this repository lives at `github.com/DavidEasden/pi-compact`. This document describes the current source tree.
+The current source requires Pi `>=0.87.1`; development and integration tests pin `1.12.0`, which requires Node.js `>=22.19.0`. The instructions below assume this repository lives at `github.com/DavidEasden/pi-compact`. This document describes the current source tree.
 
 Pi packages execute extension code, so review the source before installing.
 
@@ -113,7 +113,7 @@ This writes to the global Pi settings by default. Use `-l` to write to the curre
 pi install -l /absolute/path/to/pi-compact
 ```
 
-The extension uses Pi's `@earendil-works/pi-coding-agent` API, verified against Pi `1.7.0` for `context_edit`, post-compaction projections, and the current extension lifecycle. Pi and `typebox` are peer dependencies provided by the Pi environment; the development dependency pins Pi `1.7.0` for reproducible host integration tests.
+The extension uses Pi's `@earendil-works/pi-coding-agent` API, verified against Pi `1.12.0` for `context_edit`, post-compaction projections, and the current extension lifecycle. Pi and `typebox` are peer dependencies provided by the Pi environment; the development dependency pins Pi `1.12.0` for reproducible host integration tests.
 
 ## Configuration
 
@@ -397,7 +397,7 @@ During compaction:
 2. Converts the entries before the boundary from Pi's pre-compaction context projection into ID-bearing audit records. `context_edit` omissions affect the checkpoint's source count and hash; replacements affect the projected record content used for derived-memory inputs. The original raw entry remains available for explicit replay.
 3. Builds a checkpoint with `compactor`, `sourceCount`, `sourceHash` and `keptEntryId`. With `sessionSummary.enabled`, `sessionSummary.inject` and a session ID, `handoff.items` prioritizes initial requests, corrections, user decisions and recent checks. Each item cites an `entryId`. Paired results can also cite their `callEntryId`. Long logs retain diagnostic lines and final statistics. The complete checkpoint with a handoff fits within `min(3000, summaryMaxChars, sessionSummary.maxChars)` characters after escaping. Smaller budgets shorten excerpts, drop lower-priority items and finally fall back to a pointer.
 4. Stores `sourceEntryIds`, `sourceHash`, `sourceRecordCount`, `keptEntryId`, `omittedRecordCount`, `checkpointChars`, `summaryMaxChars`, `isSplitTurn`, and `estimatedTokensAfter` (character count / 4, rounded up; not provider usage). Pi computes its own context-wide post-compaction estimate; the extension does not invent billed usage.
-5. Previews each candidate compaction with Pi 1.7.0's `buildSessionProjection()`, checking the retained tail after omissions and replacements. Results must follow their calls, and ordinary calls must have results; the replaced prefix does not block compaction. Unsafe boundaries fall back only to earlier candidates in the current compaction window, after previewing each candidate. No safe boundary, failed projection, or an aborted request cancels compaction without falling back to LLM summarization. Pi's `error`/`aborted` assistant states may have calls without results. Once validation passes, checkpoint generation errors degrade to pointer JSON; a changed boundary gets a recomputed `isSplitTurn`.
+5. Previews each candidate compaction with Pi 1.12.0's `buildSessionProjection()`, checking the retained tail after omissions and replacements. Results must follow their calls, and ordinary calls must have results; the replaced prefix does not block compaction. Unsafe boundaries fall back only to earlier candidates in the current compaction window, after previewing each candidate. No safe boundary, failed projection, or an aborted request cancels compaction without falling back to LLM summarization. Pi's `error`/`aborted` assistant states may have calls without results. Once validation passes, checkpoint generation errors degrade to pointer JSON; a changed boundary gets a recomputed `isSplitTurn`.
 6. With memory enabled, only a successful Pi compaction can append the window manifest, session facts and summary deltas to project storage. Window IDs bind the session and actual compaction entry. Legacy `details.window` remains readable. Canceled or failed compactions do not write these records.
 
 Each `handoff.items` entry links the reported state directly to its source:
@@ -515,7 +515,7 @@ Verified so far:
 - Log locks refuse token/metadata mismatches and do not reclaim live owners by age. Invalid metadata can be reclaimed after the grace period. Portable start-time identity (Linux `/proc`, Unix `ps`, Windows `Get-Process`) and conservative unverified fallback are unit-tested without changing `process.platform` or recycling real PIDs.
 - Clean dependency installation, TypeScript type checking, and real Pi CLI extension loading.
 
-- Pi 1.7.0 SDK metadata boundaries, full overflow retry, `context_edit` omissions/replacements and candidate projections, cancellation of orphan tool results, parallel/sequential tool-batch continuation, user abort, cancellation without side effects, success-event deduplication, and session persistence/restoration.
+- Pi 1.12.0 SDK metadata boundaries, full overflow retry, `context_edit` omissions/replacements and candidate projections, cancellation of orphan tool results, parallel/sequential tool-batch continuation, user abort, cancellation without side effects, success-event deduplication, and session persistence/restoration.
 - Memory-tool disablement, session isolation, explicit historical status queries, long-content/JSON budgets, and search/read pagination.
 
 Online model API responses and billing, manual TUI interactions, and long-running behavior remain outside these tests.

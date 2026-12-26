@@ -25,7 +25,7 @@
 
 ## 安装
 
-当前源码要求 Pi `>=0.87.1`；开发与集成测试固定在 `1.7.0`；该版本要求 Node.js `>=22.19.0`。以下内容假设该仓库位于 `github.com/DavidEasden/pi-compact`。本文描述当前工作树的行为。
+当前源码要求 Pi `>=0.87.1`；开发与集成测试固定在 `1.12.0`；该版本要求 Node.js `>=22.19.0`。以下内容假设该仓库位于 `github.com/DavidEasden/pi-compact`。本文描述当前工作树的行为。
 
 Pi package 会执行扩展代码，请在安装前审查源代码。
 
@@ -113,7 +113,7 @@ pi install /absolute/path/to/pi-compact
 pi install -l /absolute/path/to/pi-compact
 ```
 
-当前项目使用 Pi 的 `@earendil-works/pi-coding-agent` API，并按 Pi `1.7.0` 验证 `context_edit`、压缩后的消息投影和当前扩展生命周期。Pi 和 `typebox` 是 peer dependencies，由 Pi 环境提供；开发依赖固定 Pi `1.7.0`，用于可重复的宿主集成测试。
+当前项目使用 Pi 的 `@earendil-works/pi-coding-agent` API，并按 Pi `1.12.0` 验证 `context_edit`、压缩后的消息投影和当前扩展生命周期。Pi 和 `typebox` 是 peer dependencies，由 Pi 环境提供；开发依赖固定 Pi `1.12.0`，用于可重复的宿主集成测试。
 
 ## 配置
 
@@ -403,7 +403,7 @@ session 中的 `pi-compact-auto-recall` 消息只保存索引，不保存恢复�
 2. 使用 Pi 提交前的 context projection，将边界之前的可见消息转换成带 ID 的审计记录。`context_edit` 的省略会影响 checkpoint 的计数和哈希，替换会影响派生记忆使用的投影记录内容；原始 entry 仍可通过显式召回回放。
 3. 生成包含 `compactor`、`sourceCount`、`sourceHash`、`keptEntryId` 的 checkpoint。当 `sessionSummary.enabled` 和 `sessionSummary.inject` 开启且可识别 session 时，在 `handoff.items` 中优先交接初始要求、范围更正、用户决定和最近验证。每项带来源 `entryId`，配对的工具结果还可用 `callEntryId` 核对调用参数。长日志优先摘取诊断行和末尾统计。带交接包的完整 JSON 上限为 `min(3000, summaryMaxChars, sessionSummary.maxChars)` 个字符，含转义。预算紧张时先缩短摘录，再减少条目，最后退回指针。
 4. 保存 `sourceEntryIds`、`sourceHash`、`sourceRecordCount`、`keptEntryId`、`omittedRecordCount`、`checkpointChars`、`summaryMaxChars`、`isSplitTurn`、`estimatedTokensAfter`（字符数 / 4 向上取整，不是 provider usage）。扩展不会伪造计费 `usage`；Pi 会自行计算包含完整上下文的压缩后估算值。
-5. 使用 Pi 1.7.0 的 `buildSessionProjection()` 预演候选 compaction，检查应用 `context_edit` 省略与替换后的保留尾部。结果必须跟在对应调用之后，普通调用必须有结果；已被 checkpoint 替换的前缀不阻塞压缩。边界不安全时在当前 compaction window 内逐个预演更早边界；没有安全边界、无法构造投影或请求中止时取消，不落回 LLM 摘要。Pi 的 `error`、`aborted` assistant 终态允许无结果调用。安全校验通过后，checkpoint 生成出错会降级为指针型 JSON；回退后重新计算 `isSplitTurn`。
+5. 使用 Pi 1.12.0 的 `buildSessionProjection()` 预演候选 compaction，检查应用 `context_edit` 省略与替换后的保留尾部。结果必须跟在对应调用之后，普通调用必须有结果；已被 checkpoint 替换的前缀不阻塞压缩。边界不安全时在当前 compaction window 内逐个预演更早边界；没有安全边界、无法构造投影或请求中止时取消，不落回 LLM 摘要。Pi 的 `error`、`aborted` assistant 终态允许无结果调用。安全校验通过后，checkpoint 生成出错会降级为指针型 JSON；回退后重新计算 `isSplitTurn`。
 6. 启用记忆时，只有 Pi 成功提交压缩后，扩展才会在项目库中追加窗口清单、会话候选和摘要增量。窗口 ID 绑定 sessionId 与实际 compaction entry。旧 `details.window` 仍可读取。压缩失败或取消时不写入这些记录。
 
 交接包直接在 `handoff.items` 的来源项上标记状态：
@@ -520,7 +520,7 @@ tests/                   单元测试
 - 日志锁在 token/metadata 不匹配时不删除，活锁不按年龄回收；无效 metadata 在宽限期后可回收。跨平台启动时间身份（Linux `/proc`、Unix `ps`、Windows `Get-Process`）与无法验证时的保守等待均有不依赖切换 `process.platform` 或真实 PID 复用的单测。
 - 干净依赖安装、TypeScript 类型检查和真实 Pi CLI 扩展加载。
 
-- Pi 1.7.0 真实 SDK 的元数据切点、完整 overflow retry、`context_edit` 省略/替换与切点预演、孤立工具结果取消、并行及顺序工具换窗后续跑、用户中止、取消后的无副作用、成功事件去重和会话保存恢复。
+- Pi 1.12.0 真实 SDK 的元数据切点、完整 overflow retry、`context_edit` 省略/替换与切点预演、孤立工具结果取消、并行及顺序工具换窗后续跑、用户中止、取消后的无副作用、成功事件去重和会话保存恢复。
 - 记忆工具禁用、session 范围隔离、显式历史状态查询、长正文与 JSON 元数据预算、搜索和读取分页。
 
 尚未覆盖线上模型 API 的真实网络响应和计费，以及交互 TUI 的人工操作与长时间运行。
